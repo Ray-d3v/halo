@@ -1,0 +1,1054 @@
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rune::color::hex;
+use rune::tok::motion;
+use rune::{
+    AppHandle, ClipboardContent, Color, Cursor, Cx, El, Icon, Path, PointerPress, PopupItem,
+    PopupMenu, ScrollSpec, Shadow, Shape, SurfaceFit, TextStyle, Tx, canvas, col, el, icon, row,
+    text, text_input,
+};
+
+use crate::icons;
+use crate::model::{
+    ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, apply_transform, hit_test_ring,
+};
+use crate::storage;
+use crate::win_ops;
+
+pub const RING_SIZE: f32 = 248.0;
+const RING_CENTER: f32 = RING_SIZE * 0.5;
+const RING_INNER: f32 = 42.0;
+const RING_OUTER: f32 = 104.0;
+const RING_OUTER_ACTIVE: f32 = 112.0;
+const RING_GAP_RAD: f32 = 0.065; // ~3.7 deg pure spacing gap, zero borders
+
+#[derive(Clone, Copy)]
+struct Palette {
+    surface: Color,
+    plate: Color,
+    plate_2: Color,
+    hover: Color,
+    accent: Color,
+    accent_soft: Color,
+    sector: Color,
+    sector_hover: Color,
+    core: Color,
+    text: Color,
+    text_2: Color,
+    icon: Color,
+    icon_on: Color,
+    icon_accent_fg: Color,
+    shadow_ambient: Color,
+    shadow_contact: Color,
+}
+
+fn c(code: &str) -> Color {
+    hex(code).unwrap_or(Color::BLACK)
+}
+
+impl Palette {
+    fn for_theme(dark: bool) -> Self {
+        if dark {
+            Self {
+                surface: c("#16171b").alpha(0.92),
+                plate: c("#202228").alpha(0.90),
+                plate_2: c("#1b1d22").alpha(0.86),
+                hover: Color::WHITE.alpha(0.065),
+                accent: c("#2f81f7"),
+                accent_soft: c("#2f81f7").alpha(0.18),
+                sector: c("#1c1e24").alpha(0.90),
+                sector_hover: c("#272a33").alpha(0.95),
+                core: c("#111216").alpha(0.72),
+                text: c("#eceef2"),
+                text_2: c("#818592"),
+                icon: c("#777c8a"),
+                icon_on: c("#f2f4f8"),
+                icon_accent_fg: Color::WHITE,
+                shadow_ambient: Color::BLACK.alpha(0.56),
+                shadow_contact: Color::BLACK.alpha(0.32),
+            }
+        } else {
+            Self {
+                surface: c("#f6f7fb").alpha(0.92),
+                plate: Color::WHITE.alpha(0.92),
+                plate_2: c("#eaedf5").alpha(0.88),
+                hover: Color::BLACK.alpha(0.048),
+                accent: c("#2563eb"),
+                accent_soft: c("#2563eb").alpha(0.14),
+                sector: Color::WHITE.alpha(0.88),
+                sector_hover: c("#eef2ff").alpha(0.96),
+                core: c("#e2e7f2").alpha(0.76),
+                text: c("#151821"),
+                text_2: c("#6e7485"),
+                icon: c("#787f91"),
+                icon_on: c("#151821"),
+                icon_accent_fg: Color::WHITE,
+                shadow_ambient: c("#1e293b").alpha(0.18),
+                shadow_contact: c("#1e293b").alpha(0.08),
+            }
+        }
+    }
+}
+
+fn slot_icon(slot: Slot) -> &'static Icon {
+    match slot {
+        Slot::History => &icons::HISTORY,
+        Slot::Transform => &icons::TRANSFORM,
+        Slot::Capture => &icons::CAPTURE,
+        Slot::Ocr => &icons::OCR,
+        Slot::Memo => &icons::MEMO,
+        Slot::Pin => &icons::PIN,
+    }
+}
+
+fn slot_a11y_label(slot: Slot) -> &'static str {
+    match slot {
+        Slot::History => "History",
+        Slot::Transform => "Transform",
+        Slot::Capture => "Capture",
+        Slot::Ocr => "OCR",
+        Slot::Memo => "Memo",
+        Slot::Pin => "Pin",
+    }
+}
+
+/// Builds a smooth annular sector polygon for radial slot `slot`.
+fn sector_path(cx: f32, cy: f32, r_in: f32, r_out: f32, a0: f32, a1: f32) -> Path {
+    const STEPS: usize = 24;
+    let mut p = Path::new();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let a = a0 + (a1 - a0) * t;
+        let pt = [cx + a.cos() * r_out, cy + a.sin() * r_out];
+        p = if i == 0 { p.move_to(pt) } else { p.line_to(pt) };
+    }
+    for i in (0..=STEPS).rev() {
+        let t = i as f32 / STEPS as f32;
+        let a = a0 + (a1 - a0) * t;
+        let pt = [cx + a.cos() * r_in, cy + a.sin() * r_in];
+        p = p.line_to(pt);
+    }
+    p.close()
+}
+
+fn build_ring_shape(s: &State, p: Palette) -> Shape {
+    let step = TAU / SLOT_COUNT as f32;
+    let mut shape = Shape::new();
+
+    // Subtle soft glow under the active sector (pure shape, zero stroke)
+    let active_idx = s.active_slot.index();
+    let active_mid = -FRAC_PI_2 + active_idx as f32 * step;
+    let glow_path = sector_path(
+        RING_CENTER,
+        RING_CENTER,
+        RING_INNER - 2.0,
+        RING_OUTER_ACTIVE + 4.0,
+        active_mid - step * 0.5 + RING_GAP_RAD * 0.5,
+        active_mid + step * 0.5 - RING_GAP_RAD * 0.5,
+    );
+    shape = shape.fill_path(&glow_path, p.accent.alpha(0.22));
+
+    for slot in Slot::ALL {
+        let mid = slot.center_angle();
+        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
+        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
+        let is_active = s.active_slot == slot;
+        let is_hover = s.hover_slot == Some(slot);
+
+        let r_out = if is_active {
+            RING_OUTER_ACTIVE
+        } else if is_hover {
+            RING_OUTER + 3.0
+        } else {
+            RING_OUTER
+        };
+        let fill = if is_active {
+            p.accent
+        } else if is_hover {
+            p.sector_hover
+        } else {
+            p.sector
+        };
+
+        let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
+        shape = shape.fill_path(&path, fill);
+    }
+
+    shape.view_box(RING_SIZE, RING_SIZE)
+}
+
+fn radial_ring(s: &State, p: Palette) -> El {
+    let mut ring = el()
+        .key("radial-ring")
+        .size(RING_SIZE, RING_SIZE)
+        .cursor(Cursor::Pointer)
+        .child(
+            canvas(build_ring_shape(s, p))
+                .absolute(0.0, 0.0)
+                .size(RING_SIZE, RING_SIZE),
+        )
+        .on_pointer_move_local(|s: &mut State, ev, _| {
+            let dx = ev.x - RING_CENTER;
+            let dy = ev.y - RING_CENTER;
+            s.hover_slot = hit_test_ring(dx, dy, RING_INNER, RING_OUTER_ACTIVE + 6.0);
+        })
+        .on_hover_change(|s: &mut State, inside, _| {
+            if !inside {
+                s.hover_slot = None;
+            }
+        })
+        .on_press_tx(|s: &mut State, tx| {
+            if let Some(slot) = s.hover_slot {
+                s.commit_memo_editor();
+                s.active_slot = slot;
+                if slot == Slot::History {
+                    sync_clipboard_now(tx);
+                }
+            }
+        });
+
+    // Place 6 crisp icons at polar sector centers (zero text labels)
+    for slot in Slot::ALL {
+        let is_active = s.active_slot == slot;
+        let is_hover = s.hover_slot == Some(slot);
+        let mid = slot.center_angle();
+        let r = if is_active {
+            (RING_INNER + RING_OUTER_ACTIVE) * 0.5
+        } else {
+            (RING_INNER + RING_OUTER) * 0.5
+        };
+        let ix = RING_CENTER + mid.cos() * r - 11.0;
+        let iy = RING_CENTER + mid.sin() * r - 11.0;
+        let fg = if is_active {
+            p.icon_accent_fg
+        } else if is_hover {
+            p.icon_on
+        } else {
+            p.icon
+        };
+
+        ring = ring.child(
+            row()
+                .key(format!("slot-{}", slot.index()))
+                .role("button")
+                .label(slot_a11y_label(slot))
+                .absolute(ix, iy)
+                .size(22.0, 22.0)
+                .center()
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.commit_memo_editor();
+                    s.active_slot = slot;
+                    if slot == Slot::History {
+                        sync_clipboard_now(tx);
+                    }
+                })
+                .child(icon(slot_icon(slot), 19.0).color(fg)),
+        );
+    }
+
+    // Center drag core: translucent floating hub (zero borders, drag anywhere inside)
+    let core_d = 66.0;
+    let core_pos = RING_CENTER - core_d * 0.5;
+    ring = ring.child(
+        row()
+            .key("ring-core")
+            .absolute(core_pos, core_pos)
+            .size(core_d, core_d)
+            .center()
+            .radius(core_d * 0.5)
+            .fill(p.core)
+            .window_drag()
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(if s.pinned_window { p.accent } else { p.icon.alpha(0.55) }),
+            ),
+    );
+
+    ring
+}
+
+pub fn sync_clipboard_now(tx: &mut Tx) {
+    tx.read_clipboard(|s: &mut State, content, _| {
+        let t = content.text();
+        if !t.trim().is_empty() {
+            s.add_clip_text(t.to_owned());
+        }
+    });
+}
+
+fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
+    handle.update(|s, _| s.capture_busy = true);
+    let handle_hide = handle.clone();
+    if fullscreen {
+        handle_hide.hide();
+    }
+    std::thread::spawn(move || {
+        if fullscreen {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
+        let filename = format!("halo-{}.png", storage::now_unix());
+        let out = storage::captures_dir().join(filename);
+        let result = if fullscreen {
+            win_ops::capture_fullscreen(&out)
+        } else {
+            win_ops::capture_region(&out)
+        };
+        handle.update(move |s, _| {
+            s.capture_busy = false;
+            if let Some(path) = result {
+                s.add_capture(path);
+            }
+        });
+        if fullscreen {
+            handle.open();
+            handle.focus();
+        }
+    });
+}
+
+fn spawn_ocr(handle: AppHandle<State>, snip_first: bool) {
+    handle.update(|s, _| s.ocr_busy = true);
+    std::thread::spawn(move || {
+        if snip_first {
+            let out = storage::captures_dir().join(format!("halo-ocr-{}.png", storage::now_unix()));
+            let _ = win_ops::capture_region(&out);
+        }
+        let text = win_ops::ocr_clipboard_image();
+        handle.update(move |s, tx| {
+            s.ocr_busy = false;
+            if let Some(extracted) = text {
+                s.ocr_result = extracted.clone();
+                s.add_clip_text(extracted.clone());
+                tx.copy_rich(ClipboardContent::new(extracted));
+            }
+        });
+    });
+}
+
+fn spawn_toggle_topmost(handle: AppHandle<State>) {
+    std::thread::spawn(move || {
+        if let Some(is_top) = win_ops::toggle_previous_window_topmost() {
+            handle.update(move |s, _| s.pinned_window = is_top);
+        }
+    });
+}
+
+fn spawn_eyedropper(handle: AppHandle<State>) {
+    std::thread::spawn(move || {
+        if let Some(hex_col) = win_ops::pick_cursor_color() {
+            handle.update(move |s, tx| {
+                s.add_color(hex_col.clone());
+                tx.copy_rich(ClipboardContent::new(hex_col));
+            });
+        }
+    });
+}
+
+fn icon_btn(
+    key: impl Into<String>,
+    ic: &'static Icon,
+    size: f32,
+    label: &'static str,
+    fg: Color,
+    p: Palette,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .size(26.0, 26.0)
+        .center()
+        .radius(7.0)
+        .continuous_corners()
+        .fill(Color::TRANSPARENT)
+        .hover(p.hover)
+        .cursor(Cursor::Pointer)
+        .motion(motion::SNAPPY)
+        .child(icon(ic, size).color(fg))
+        .on_press_tx(on_press)
+}
+
+fn action_tile(
+    key: &'static str,
+    ic: &'static Icon,
+    label: &'static str,
+    active: bool,
+    p: Palette,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .grow(1.0)
+        .h(46.0)
+        .center()
+        .radius(11.0)
+        .continuous_corners()
+        .fill(if active { p.accent } else { p.plate })
+        .hover(if active { p.accent } else { p.hover })
+        .cursor(Cursor::Pointer)
+        .motion(motion::SNAPPY)
+        .child(icon(ic, 19.0).color(if active { p.icon_accent_fg } else { p.icon_on }))
+        .on_press_tx(on_press)
+}
+
+fn empty_icon_well(ic: &'static Icon, p: Palette) -> El {
+    row()
+        .key("empty-well")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .radius(11.0)
+        .continuous_corners()
+        .fill(p.plate_2)
+        .child(icon(ic, 24.0).color(p.icon.alpha(0.65)))
+}
+
+fn open_clip_menu(item: &ClipItem, press: PointerPress, tx: &mut Tx) {
+    let id = item.id;
+    let content = item.content.clone();
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("copy", "Copy"))
+        .item(PopupItem::new("pin", if item.pinned { "Unpin" } else { "Pin" }))
+        .separator()
+        .item(PopupItem::new("remove", "Remove"));
+
+    tx.popup_menu(menu, press, move |s: &mut State, picked, tx| match picked {
+        Some("copy") => {
+            s.copied_id = Some(id);
+            tx.copy_rich(ClipboardContent::new(content.clone()));
+        }
+        Some("pin") => s.toggle_clip_pin(id),
+        Some("remove") => s.remove_clip(id),
+        _ => {}
+    });
+}
+
+fn history_body(s: &State, p: Palette) -> El {
+    if s.clipboard.is_empty() {
+        return empty_icon_well(&icons::HISTORY, p);
+    }
+
+    let mut list = col()
+        .key("history-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(5.0)
+        .scroll(ScrollSpec::default());
+
+    for item in &s.clipboard {
+        let id = item.id;
+        let content_copy = item.content.clone();
+        let item_menu = item.clone();
+        let copied = s.copied_id == Some(id);
+
+        if item.kind == ClipKind::Image {
+            let path = PathBuf::from(&item.content);
+            let visual = if let Some(img) = s.thumbnail_for(&path) {
+                el().w_full()
+                    .h(72.0)
+                    .radius(9.0)
+                    .continuous_corners()
+                    .clip_rounded(9.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            } else {
+                row()
+                    .w_full()
+                    .h(52.0)
+                    .center()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(p.plate)
+                    .child(icon(&icons::IMAGE, 18.0).color(p.icon))
+            };
+            list = list.child(
+                el().key(format!("clip-{id}"))
+                    .w_full()
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut State, tx| {
+                        s.copied_id = Some(id);
+                        let _ = tx.open_path(&path);
+                    })
+                    .on_secondary_press(move |_: &mut State, press, tx| {
+                        open_clip_menu(&item_menu, press, tx);
+                    })
+                    .child(visual),
+            );
+            continue;
+        }
+
+        let leading = match item.kind {
+            ClipKind::Color => el()
+                .size(12.0, 12.0)
+                .radius(6.0)
+                .fill(c(item.content.trim())),
+            ClipKind::Link => icon(&icons::LINK, 14.0).color(p.accent),
+            _ => icon(&icons::TEXT, 14.0).color(p.icon),
+        };
+
+        let mut card = row()
+            .key(format!("clip-{id}"))
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(9.0)
+            .continuous_corners()
+            .fill(if copied { p.accent_soft } else { p.plate })
+            .hover(p.hover)
+            .cursor(Cursor::Pointer)
+            .motion(motion::SNAPPY)
+            .on_press_tx(move |s: &mut State, tx| {
+                s.copied_id = Some(id);
+                tx.copy_rich(ClipboardContent::new(content_copy.clone()));
+            })
+            .on_secondary_press(move |_: &mut State, press, tx| {
+                open_clip_menu(&item_menu, press, tx);
+            })
+            .child(leading)
+            .child(
+                text(item.single_line())
+                    .font(TextStyle::new(12.0, 460.0))
+                    .color(p.text)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+
+        if copied {
+            card = card.child(icon(&icons::CHECK, 13.0).color(p.accent));
+        } else if item.pinned {
+            card = card.child(el().size(5.0, 5.0).radius(2.5).fill(p.accent));
+        }
+        list = list.child(card);
+    }
+
+    list
+}
+
+fn transform_body(s: &State, p: Palette) -> El {
+    let preview_str = s.latest_text_clip().unwrap_or("").to_owned();
+    let preview = if preview_str.is_empty() {
+        row()
+            .w_full()
+            .h(56.0)
+            .center()
+            .radius(10.0)
+            .continuous_corners()
+            .fill(p.plate_2)
+            .child(icon(&icons::TEXT, 18.0).color(p.icon.alpha(0.6)))
+    } else {
+        row()
+            .w_full()
+            .h(56.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .continuous_corners()
+            .fill(p.plate_2)
+            .child(
+                text(preview_str)
+                    .font(TextStyle::new(11.5, 450.0))
+                    .color(p.text_2)
+                    .truncate()
+                    .w_full(),
+            )
+    };
+
+    let run_op = |op: TransformOp| {
+        move |s: &mut State, tx: &mut Tx| {
+            if let Some(src) = s.latest_text_clip().map(str::to_owned) {
+                let out = apply_transform(&src, op);
+                s.last_transform = Some(op);
+                s.add_clip_text(out.clone());
+                tx.copy_rich(ClipboardContent::new(out));
+            }
+        }
+    };
+
+    let row1 = row()
+        .w_full()
+        .gap(8.0)
+        .child(action_tile(
+            "tx-plain",
+            &icons::TEXT,
+            "Plain text",
+            s.last_transform == Some(TransformOp::Plain),
+            p,
+            run_op(TransformOp::Plain),
+        ))
+        .child(action_tile(
+            "tx-join",
+            &icons::JOIN_LINES,
+            "Join lines",
+            s.last_transform == Some(TransformOp::JoinLines),
+            p,
+            run_op(TransformOp::JoinLines),
+        ))
+        .child(action_tile(
+            "tx-json",
+            &icons::BRACES,
+            "Format JSON",
+            s.last_transform == Some(TransformOp::JsonPretty),
+            p,
+            run_op(TransformOp::JsonPretty),
+        ));
+
+    let row2 = row()
+        .w_full()
+        .gap(8.0)
+        .child(action_tile(
+            "tx-url",
+            &icons::PERCENT,
+            "URL decode",
+            s.last_transform == Some(TransformOp::UrlDecode),
+            p,
+            run_op(TransformOp::UrlDecode),
+        ))
+        .child(action_tile(
+            "tx-dedup",
+            &icons::DEDUP,
+            "Deduplicate lines",
+            s.last_transform == Some(TransformOp::DedupLines),
+            p,
+            run_op(TransformOp::DedupLines),
+        ))
+        .child(action_tile(
+            "tx-compact",
+            &icons::TRANSFORM,
+            "Compact whitespace",
+            s.last_transform == Some(TransformOp::CompactSpace),
+            p,
+            run_op(TransformOp::CompactSpace),
+        ));
+
+    col()
+        .key("transform-body")
+        .w_full()
+        .grow(1.0)
+        .gap(10.0)
+        .child(preview)
+        .child(row1)
+        .child(row2)
+}
+
+fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
+    let h_region = handle.clone();
+    let h_full = handle;
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(action_tile(
+            "cap-region",
+            &icons::CAPTURE,
+            "Region capture",
+            s.capture_busy,
+            p,
+            move |_, _| spawn_capture((*h_region).clone(), false),
+        ))
+        .child(action_tile(
+            "cap-full",
+            &icons::FULLSCREEN,
+            "Fullscreen capture",
+            false,
+            p,
+            move |_, _| spawn_capture((*h_full).clone(), true),
+        ))
+        .child(action_tile(
+            "cap-folder",
+            &icons::FOLDER,
+            "Open captures folder",
+            false,
+            p,
+            |_, tx| {
+                let _ = tx.open_path(&storage::captures_dir());
+            },
+        ));
+
+    let gallery = if s.captures.is_empty() {
+        empty_icon_well(&icons::IMAGE, p)
+    } else {
+        let mut list = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(6.0)
+            .scroll(ScrollSpec::default());
+        for cap in s.captures.iter().take(6) {
+            let path = PathBuf::from(&cap.path);
+            let visual = if let Some(img) = s.thumbnail_for(&path) {
+                el().w_full()
+                    .h(82.0)
+                    .radius(9.0)
+                    .continuous_corners()
+                    .clip_rounded(9.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            } else {
+                row()
+                    .w_full()
+                    .h(44.0)
+                    .center()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(p.plate)
+                    .child(icon(&icons::IMAGE, 18.0).color(p.icon))
+            };
+            list = list.child(
+                el().key(format!("cap-{}", cap.id))
+                    .w_full()
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |_: &mut State, tx| {
+                        let _ = tx.open_path(&path);
+                    })
+                    .child(visual),
+            );
+        }
+        list
+    };
+
+    col()
+        .key("capture-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(actions)
+        .child(gallery)
+}
+
+fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
+    let h_clip = handle.clone();
+    let h_snip = handle;
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(action_tile(
+            "ocr-snip",
+            &icons::CAPTURE,
+            "Snip and OCR",
+            s.ocr_busy,
+            p,
+            move |_, _| spawn_ocr((*h_snip).clone(), true),
+        ))
+        .child(action_tile(
+            "ocr-clip",
+            &icons::OCR,
+            "OCR clipboard image",
+            false,
+            p,
+            move |_, _| spawn_ocr((*h_clip).clone(), false),
+        ));
+
+    let result_box = if s.ocr_result.is_empty() {
+        empty_icon_well(&icons::OCR, p)
+    } else {
+        let out = s.ocr_result.clone();
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(12.0)
+            .radius(11.0)
+            .continuous_corners()
+            .fill(p.plate)
+            .hover(p.hover)
+            .cursor(Cursor::Pointer)
+            .scroll(ScrollSpec::default())
+            .on_press_tx(move |_: &mut State, tx| {
+                tx.copy_rich(ClipboardContent::new(out.clone()));
+            })
+            .child(
+                text(s.ocr_result.clone())
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(p.text)
+                    .w_full()
+                    .wrap(),
+            )
+    };
+
+    col()
+        .key("ocr-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(actions)
+        .child(result_box)
+}
+
+fn memo_body(s: &State, p: Palette) -> El {
+    let mut dots = row().gap(6.0).center_y();
+    for i in 0..s.memos.len() {
+        let active = i == s.active_memo;
+        dots = dots.child(
+            el().key(format!("memo-dot-{i}"))
+                .role("button")
+                .label("Memo page")
+                .size(if active { 14.0 } else { 6.0 }, 6.0)
+                .radius(3.0)
+                .fill(if active { p.accent } else { p.icon.alpha(0.45) })
+                .cursor(Cursor::Pointer)
+                .motion(motion::SNAPPY)
+                .on_press(move |s: &mut State| s.select_memo(i)),
+        );
+    }
+
+    let memo_text = s.memo_edit.text.clone();
+    let controls = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(dots)
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(icon_btn(
+                    "memo-add",
+                    &icons::PLUS,
+                    14.0,
+                    "New memo",
+                    p.icon,
+                    p,
+                    |s, _| s.add_memo(),
+                ))
+                .child(icon_btn(
+                    "memo-copy",
+                    &icons::COPY,
+                    13.0,
+                    "Copy memo",
+                    p.icon,
+                    p,
+                    move |s, tx| {
+                        s.commit_memo_editor();
+                        if !memo_text.trim().is_empty() {
+                            tx.copy_rich(ClipboardContent::new(memo_text.clone()));
+                        }
+                    },
+                ))
+                .child(icon_btn(
+                    "memo-del",
+                    &icons::TRASH,
+                    13.0,
+                    "Delete memo",
+                    p.icon,
+                    p,
+                    |s, _| s.remove_active_memo(),
+                )),
+        );
+
+    let editor = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(11.0)
+        .radius(11.0)
+        .continuous_corners()
+        .fill(p.plate)
+        .child(
+            text_input(&s.memo_edit, TextStyle::new(12.5, 450.0))
+                .key("memo-input")
+                .label("Memo")
+                .color(p.text)
+                .w_full()
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.memo_edit),
+        );
+
+    col()
+        .key("memo-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(controls)
+        .child(editor)
+}
+
+fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
+    let h_pin = handle.clone();
+    let h_pick = handle;
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(action_tile(
+            "tool-topmost",
+            &icons::LAYERS,
+            "Toggle window always on top",
+            s.pinned_window,
+            p,
+            move |_, _| spawn_toggle_topmost((*h_pin).clone()),
+        ))
+        .child(action_tile(
+            "tool-eyedropper",
+            &icons::EYEDROPPER,
+            "Pick color under cursor",
+            false,
+            p,
+            move |_, _| spawn_eyedropper((*h_pick).clone()),
+        ));
+
+    let swatches = if s.colors.is_empty() {
+        empty_icon_well(&icons::EYEDROPPER, p)
+    } else {
+        let mut grid = col().w_full().grow(1.0).gap(8.0);
+        for chunk in s.colors.chunks(3) {
+            let mut r = row().w_full().grow(1.0).gap(8.0);
+            for hex_code in chunk {
+                let code = hex_code.clone();
+                let swatch_color = c(hex_code);
+                r = r.child(
+                    row()
+                        .key(format!("swatch-{hex_code}"))
+                        .role("button")
+                        .label("Copy color")
+                        .grow(1.0)
+                        .h_full()
+                        .center()
+                        .radius(12.0)
+                        .continuous_corners()
+                        .fill(p.plate)
+                        .hover(p.hover)
+                        .cursor(Cursor::Pointer)
+                        .motion(motion::SNAPPY)
+                        .on_press_tx(move |_: &mut State, tx| {
+                            tx.copy_rich(ClipboardContent::new(code.clone()));
+                        })
+                        .child(el().size(28.0, 28.0).radius(14.0).fill(swatch_color)),
+                );
+            }
+            grid = grid.child(r);
+        }
+        grid
+    };
+
+    col()
+        .key("pin-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(actions)
+        .child(swatches)
+}
+
+fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
+    // Minimal icon-only top bar: active slot glyph + subtle drag space + theme & hide icons
+    let header = row()
+        .w_full()
+        .center_y()
+        .child(
+            row()
+                .size(26.0, 26.0)
+                .center()
+                .radius(8.0)
+                .continuous_corners()
+                .fill(p.accent_soft)
+                .child(icon(slot_icon(s.active_slot), 14.0).color(p.accent)),
+        )
+        .child(el().grow(1.0).h(26.0).window_drag())
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(icon_btn(
+                    "btn-theme",
+                    &icons::THEME,
+                    13.0,
+                    "Switch theme",
+                    p.icon,
+                    p,
+                    |s, _| s.cycle_theme(),
+                ))
+                .child(icon_btn(
+                    "btn-hide",
+                    &icons::CLOSE,
+                    13.0,
+                    "Hide",
+                    p.icon,
+                    p,
+                    |s, tx| {
+                        s.commit_memo_editor();
+                        tx.close_window();
+                    },
+                )),
+        );
+
+    let body = match s.active_slot {
+        Slot::History => history_body(s, p),
+        Slot::Transform => transform_body(s, p),
+        Slot::Capture => {
+            if let Some(h) = handle {
+                capture_body(s, p, h)
+            } else {
+                empty_icon_well(&icons::CAPTURE, p)
+            }
+        }
+        Slot::Ocr => {
+            if let Some(h) = handle {
+                ocr_body(s, p, h)
+            } else {
+                empty_icon_well(&icons::OCR, p)
+            }
+        }
+        Slot::Memo => memo_body(s, p),
+        Slot::Pin => {
+            if let Some(h) = handle {
+                pin_body(s, p, h)
+            } else {
+                empty_icon_well(&icons::PIN, p)
+            }
+        }
+    };
+
+    col()
+        .key("satellite-panel")
+        .w(272.0)
+        .h(284.0)
+        .padding(14.0)
+        .gap(12.0)
+        .radius(18.0)
+        .continuous_corners()
+        .clip_rounded(18.0)
+        .fill(p.surface)
+        .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
+        .box_shadow(Shadow::core_animation(0.0, 16.0, 36.0, p.shadow_ambient))
+        .child(header)
+        .child(body)
+}
+
+pub fn view_with_handle(
+    s: &State,
+    cx: &mut Cx<State>,
+    handle: Option<Arc<AppHandle<State>>>,
+) -> El {
+    let dark = s.theme.is_dark(cx.system_dark());
+    let p = Palette::for_theme(dark);
+
+    // Pure spatial separation (24px breathing gap), zero connector lines or outer frames
+    row()
+        .key("halo-root")
+        .w_full()
+        .h_full()
+        .padding(20.0)
+        .gap(24.0)
+        .center()
+        .child(satellite_panel(s, p, handle))
+        .child(radial_ring(s, p))
+}
+
+#[cfg(test)]
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    view_with_handle(s, cx, None)
+}
