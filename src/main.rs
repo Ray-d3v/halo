@@ -354,6 +354,8 @@ fn main() {
         win_ops::MouseWatcher::start(mouse_enabled.clone(), move |sig| match sig {
             win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
             win_ops::MouseSignal::ChargeStart => {
+                // Reset reveal_step synchronously BEFORE async snapshot so ChargeStep(2..=6) can never be overwritten back to 1
+                h_mouse.update(|s, _| s.reveal_step = 0);
                 let h_open = h_mouse.clone();
                 std::thread::spawn(move || {
                     let snap = win_ops::capture_desktop_snapshot();
@@ -361,7 +363,9 @@ fn main() {
                         if let Some(mon) = snap {
                             s.set_desktop_snapshot(mon);
                         }
-                        s.reveal_step = 1;
+                        if s.reveal_step == 0 {
+                            s.reveal_step = 1;
+                        }
                         ui::sync_clipboard_now(tx);
                     });
                     h_open.open();
