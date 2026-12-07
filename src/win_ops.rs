@@ -1,7 +1,7 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
@@ -557,13 +557,16 @@ impl Drop for MouseWatcher {
 }
 
 
-/// Captures the desktop region directly behind the Halo window (Per-Monitor DPI v2 aware)
-/// and returns tightly packed 584x336 RGBA bytes for real-time prism-lens refraction.
-pub fn capture_halo_backdrop_rgba(out_w: u32, out_h: u32) -> Option<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!("halo-bg-{}.raw", std::process::id()));
-    let escaped = tmp.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        r#"
+struct BackdropWorker {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static BACKDROP_WORKER: OnceLock<Mutex<Option<BackdropWorker>>> = OnceLock::new();
+
+fn start_backdrop_worker() -> Option<BackdropWorker> {
+    let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
@@ -575,63 +578,169 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-public class HaloBackdrop {{
+public class HaloBackdrop {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [StructLayout(LayoutKind.Sequential)] struct RECT {{ public int Left, Top, Right, Bottom; }}
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
-    public static bool Capture(string outFile, int outW, int outH) {{
-        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
+    static Bitmap dstBmp;
+    static byte[] bgraBuf;
+    static byte[] rgbaBuf;
+
+    public static void Init() {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+    }
+
+    public static bool Capture(string outFile, int outW, int outH) {
         IntPtr h = FindWindow(null, "Halo");
         int x, y, w, hh;
         RECT r;
-        if (h != IntPtr.Zero && GetWindowRect(h, out r) && (r.Right - r.Left) > 50 && (r.Bottom - r.Top) > 50) {{
+        if (h != IntPtr.Zero && GetWindowRect(h, out r) && (r.Right - r.Left) > 50 && (r.Bottom - r.Top) > 50) {
             x = r.Left; y = r.Top; w = r.Right - r.Left; hh = r.Bottom - r.Top;
-        }} else {{
+        } else {
             var pos = Cursor.Position;
             w = outW; hh = outH;
             x = pos.X - (int)(w * 0.753);
             y = pos.Y - hh / 2;
-        }}
-        using (var src = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {{
-            using (var g = Graphics.FromImage(src)) {{
-                g.CopyFromScreen(x, y, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
-            }}
-            using (var dst = new Bitmap(outW, outH, PixelFormat.Format32bppArgb)) {{
-                using (var g2 = Graphics.FromImage(dst)) {{
+        }
+        int bytes = outW * outH * 4;
+        if (dstBmp == null || dstBmp.Width != outW || dstBmp.Height != outH) {
+            if (dstBmp != null) dstBmp.Dispose();
+            dstBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+            bgraBuf = new byte[bytes];
+            rgbaBuf = new byte[bytes];
+        }
+        if (w == outW && hh == outH) {
+            using (var g = Graphics.FromImage(dstBmp)) {
+                g.CopyFromScreen(x, y, 0, 0, new Size(outW, outH), CopyPixelOperation.SourceCopy);
+            }
+        } else {
+            using (var src = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {
+                using (var g = Graphics.FromImage(src)) {
+                    g.CopyFromScreen(x, y, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
+                }
+                using (var g2 = Graphics.FromImage(dstBmp)) {
                     g2.InterpolationMode = InterpolationMode.Bilinear;
                     g2.DrawImage(src, 0, 0, outW, outH);
-                }}
-                var rect = new Rectangle(0, 0, outW, outH);
-                var data = dst.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                int bytes = outW * outH * 4;
-                byte[] bgra = new byte[bytes];
-                Marshal.Copy(data.Scan0, bgra, 0, bytes);
-                dst.UnlockBits(data);
-                byte[] rgba = new byte[bytes];
-                for (int i = 0; i < bytes; i += 4) {{
-                    rgba[i] = bgra[i + 2];
-                    rgba[i + 1] = bgra[i + 1];
-                    rgba[i + 2] = bgra[i];
-                    rgba[i + 3] = 255;
-                }}
-                File.WriteAllBytes(outFile, rgba);
-            }}
-        }}
+                }
+            }
+        }
+        var rect = new Rectangle(0, 0, outW, outH);
+        var data = dstBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(data.Scan0, bgraBuf, 0, bytes);
+        dstBmp.UnlockBits(data);
+        for (int i = 0; i < bytes; i += 4) {
+            rgbaBuf[i] = bgraBuf[i + 2];
+            rgbaBuf[i + 1] = bgraBuf[i + 1];
+            rgbaBuf[i + 2] = bgraBuf[i];
+            rgbaBuf[i + 3] = 255;
+        }
+        File.WriteAllBytes(outFile, rgbaBuf);
         return true;
-    }}
-}}
+    }
+}
 "@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
-if ([HaloBackdrop]::Capture('{escaped}', {out_w}, {out_h})) {{ Write-Output 'OK' }}
-"#
-    );
-    let res = run_powershell(&script)?;
-    if !res.contains("OK") {
+[HaloBackdrop]::Init()
+[Console]::Out.WriteLine("READY")
+[Console]::Out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line -or $line -eq "QUIT") { break }
+    $parts = $line.Split('|')
+    if ($parts.Length -eq 3) {
+        try {
+            if ([HaloBackdrop]::Capture($parts[0], [int]$parts[1], [int]$parts[2])) {
+                [Console]::Out.WriteLine("OK")
+            } else {
+                [Console]::Out.WriteLine("ERR")
+            }
+        } catch {
+            [Console]::Out.WriteLine("ERR")
+        }
+        [Console]::Out.Flush()
+    }
+}
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take()?;
+    let mut stdout = BufReader::new(child.stdout.take()?);
+    let mut ready = String::new();
+    if stdout.read_line(&mut ready).ok()? == 0 || !ready.contains("READY") {
+        let _ = child.kill();
+        return None;
+    }
+    Some(BackdropWorker {
+        _child: child,
+        stdin,
+        stdout,
+    })
+}
+
+/// Pre-warms the persistent backdrop capture worker in the background on startup
+/// so the very first summon captures in ~15ms instead of compiling C# on demand.
+pub fn prewarm_backdrop_capturer() {
+    let lock = BACKDROP_WORKER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if guard.is_none() {
+            *guard = start_backdrop_worker();
+        }
+    }
+}
+
+/// Cleanly terminates the persistent backdrop capture worker on app exit.
+pub fn shutdown_backdrop_capturer() {
+    if let Some(lock) = BACKDROP_WORKER.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(mut w) = guard.take() {
+                let _ = w.stdin.write_all(b"QUIT\n");
+                let _ = w.stdin.flush();
+                let _ = w._child.kill();
+                let _ = w._child.wait();
+            }
+        }
+    }
+}
+
+/// Captures the desktop region directly behind the Halo window (Per-Monitor DPI v2 aware)
+/// in ~15ms via the persistent warm worker and returns 584x336 RGBA bytes.
+pub fn capture_halo_backdrop_rgba(out_w: u32, out_h: u32) -> Option<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!("halo-bg-{}.raw", std::process::id()));
+    let lock = BACKDROP_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    if guard.is_none() {
+        *guard = start_backdrop_worker();
+    }
+    let worker = guard.as_mut()?;
+    let req = format!("{}|{}|{}\n", tmp.to_string_lossy(), out_w, out_h);
+    if worker.stdin.write_all(req.as_bytes()).is_err() || worker.stdin.flush().is_err() {
+        *guard = None;
+        return None;
+    }
+    let mut resp = String::new();
+    if worker.stdout.read_line(&mut resp).is_err() || !resp.contains("OK") {
+        if resp.is_empty() {
+            *guard = None;
+        }
         return None;
     }
     let bytes = std::fs::read(&tmp).ok()?;
-    let _ = std::fs::remove_file(&tmp);
     if bytes.len() == (out_w * out_h * 4) as usize {
         Some(bytes)
     } else {

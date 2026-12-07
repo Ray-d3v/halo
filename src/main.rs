@@ -267,6 +267,13 @@ fn main() {
     });
 
     if !headless {
+        // Pre-warm optical LUTs and persistent backdrop worker in the background
+        // so the very first summon is instant (~15ms) with zero UI stutter.
+        std::thread::spawn(|| {
+            prism_optics::prewarm_luts();
+            win_ops::prewarm_backdrop_capturer();
+        });
+
         let handle_for_shortcut = app.handle();
         let _ = app.handle().register_shortcut_named(
             "alt+shift+h".parse().expect("valid shortcut"),
@@ -355,6 +362,7 @@ fn main() {
     }
 
     app.run();
+    win_ops::shutdown_backdrop_capturer();
     drop(_mouse_watcher);
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 }

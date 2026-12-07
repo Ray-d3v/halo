@@ -254,43 +254,100 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
     shape.view_box(RING_SIZE, RING_SIZE)
 }
 
-fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
-    let ring_surface = if s.backdrop_rgba.is_some() {
-        el().absolute(0.0, 0.0)
-            .size(RING_SIZE, RING_SIZE)
-            .pixels_fit(&s.ring_lens_px, SurfaceFit::Fill)
-    } else {
-        canvas(build_ring_shape(s, p))
-            .absolute(0.0, 0.0)
-            .size(RING_SIZE, RING_SIZE)
-            .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle()))
-    };
+/// Lightweight GPU-only active/hover highlight layered over the refracted glass ring
+/// so hovering and clicking do 0ms of CPU pixel work and 0 texture uploads.
+fn build_ring_overlay(s: &State, p: Palette) -> Shape {
+    let mut shape = Shape::new();
+    let step = TAU / SLOT_COUNT as f32;
 
+    for slot in Slot::ALL {
+        let is_active = s.active_slot == slot;
+        let is_hover = s.hover_slot == Some(slot);
+        if !is_active && !is_hover {
+            continue;
+        }
+        let mid = slot.center_angle();
+        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
+        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
+        let r_out = if is_active {
+            RING_OUTER_ACTIVE
+        } else {
+            RING_OUTER + 3.0
+        };
+        let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
+        let fill = if is_active {
+            p.accent.alpha(0.58)
+        } else {
+            Color::WHITE.alpha(0.16)
+        };
+        shape = shape.fill_path(&path, fill);
+
+        let rim = sector_path(
+            RING_CENTER,
+            RING_CENTER,
+            r_out - 2.2,
+            r_out,
+            a0 + 0.025,
+            a1 - 0.025,
+        );
+        shape = shape.fill_path(
+            &rim,
+            if is_active {
+                Color::WHITE.alpha(0.38)
+            } else {
+                Color::WHITE.alpha(0.22)
+            },
+        );
+    }
+
+    shape.view_box(RING_SIZE, RING_SIZE)
+}
+
+fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
     let mut ring = el()
         .key("radial-ring")
         .size(RING_SIZE, RING_SIZE)
-        .cursor(Cursor::Pointer)
-        .child(ring_surface)
+        .cursor(Cursor::Pointer);
+
+    if s.backdrop_rgba.is_some() {
+        ring = ring
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(RING_SIZE, RING_SIZE)
+                    .pixels_fit(&s.ring_lens_px, SurfaceFit::Fill),
+            )
+            .child(
+                canvas(build_ring_overlay(s, p))
+                    .absolute(0.0, 0.0)
+                    .size(RING_SIZE, RING_SIZE),
+            );
+    } else {
+        ring = ring.child(
+            canvas(build_ring_shape(s, p))
+                .absolute(0.0, 0.0)
+                .size(RING_SIZE, RING_SIZE)
+                .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle())),
+        );
+    }
+
+    ring = ring
         .on_pointer_move_local(move |s: &mut State, ev, _| {
             let dx = ev.x - RING_CENTER;
             let dy = ev.y - RING_CENTER;
             let next = hit_test_ring(dx, dy, RING_INNER, RING_OUTER_ACTIVE + 6.0);
             if s.hover_slot != next {
                 s.hover_slot = next;
-                s.refresh_lens_textures(dark);
             }
         })
         .on_hover_change(move |s: &mut State, inside, _| {
             if !inside && s.hover_slot.is_some() {
                 s.hover_slot = None;
-                s.refresh_lens_textures(dark);
             }
         })
         .on_press_tx(move |s: &mut State, tx| {
             if let Some(slot) = s.hover_slot {
                 s.commit_memo_editor();
                 s.active_slot = slot;
-                s.refresh_lens_textures(dark);
                 if slot == Slot::History {
                     sync_clipboard_now(tx);
                 }

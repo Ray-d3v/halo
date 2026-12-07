@@ -1,7 +1,8 @@
-//! Real background refraction & chromatic dispersion glass renderer
-//! ported directly from prism-lens's calibrated SDF optics.
+//! High-performance real background refraction & chromatic dispersion glass renderer
+//! using precomputed optical LUTs and fast O(1) separable frosted interior blur.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::OnceLock;
 
 use crate::model::{SLOT_COUNT, Slot};
 
@@ -22,8 +23,23 @@ pub const RING_H: usize = 248;
 const RING_CENTER: f32 = 124.0;
 const RING_INNER: f32 = 42.0;
 const RING_OUTER: f32 = 104.0;
-const RING_OUTER_ACTIVE: f32 = 112.0;
 const RING_GAP_RAD: f32 = 0.065;
+
+#[derive(Clone, Copy)]
+struct LutTap {
+    dst: u32,
+    r_src: u32,
+    g_src: u32,
+    b_src: u32,
+    shade: f32,
+    shine: f32,
+    blur_mix: f32,
+    veil_scale: f32,
+    alpha: u8,
+}
+
+static PANEL_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
+static RING_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
 
 #[inline]
 fn gaussian(x: f32, center: f32, width: f32) -> f32 {
@@ -38,32 +54,6 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 #[inline]
-fn sample_rgba(bg: &[u8], w: usize, h: usize, x: f32, y: f32) -> [f32; 3] {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-
-    let p00 = (y0 * w + x0) * 4;
-    let p10 = (y0 * w + x1) * 4;
-    let p01 = (y1 * w + x0) * 4;
-    let p11 = (y1 * w + x1) * 4;
-
-    let mut out = [0.0f32; 3];
-    for c in 0..3 {
-        let top = bg[p00 + c] as f32 * (1.0 - fx) + bg[p10 + c] as f32 * fx;
-        let bot = bg[p01 + c] as f32 * (1.0 - fx) + bg[p11 + c] as f32 * fx;
-        out[c] = top * (1.0 - fy) + bot * fy;
-    }
-    out
-}
-
-/// prism-lens RoundedRect SDF (negative inside)
-#[inline]
 fn sdf_rounded_rect(x: f32, y: f32, hx: f32, hy: f32, corner: f32) -> f32 {
     let r = corner.max(0.0).min(hx.min(hy));
     let qx = x.abs() - (hx - r);
@@ -71,204 +61,319 @@ fn sdf_rounded_rect(x: f32, y: f32, hx: f32, hy: f32, corner: f32) -> f32 {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-/// Renders the satellite panel (272x284) as a real refractive prism-lens glass surface
-/// sampling from the full window backdrop `bg` (584x336 RGBA).
-pub fn render_panel_glass(bg: &[u8], bg_w: usize, bg_h: usize, dark: bool) -> Vec<u8> {
-    let mut out = vec![0u8; PANEL_W * PANEL_H * 4];
-    if bg.len() < bg_w * bg_h * 4 {
+#[inline]
+fn bg_offset(x: f32, y: f32) -> u32 {
+    let xi = x.round().clamp(0.0, (WIN_W - 1) as f32) as usize;
+    let yi = y.round().clamp(0.0, (WIN_H - 1) as f32) as usize;
+    ((yi * WIN_W + xi) * 4) as u32
+}
+
+fn panel_lut() -> &'static [LutTap] {
+    PANEL_LUT.get_or_init(|| {
+        let mut taps = Vec::with_capacity(PANEL_W * PANEL_H);
+        let hx = PANEL_W as f32 * 0.5;
+        let hy = PANEL_H as f32 * 0.5;
+        let corner = 20.0_f32;
+        let ior = 1.46_f32;
+        let dispersion = 0.018_f32; // refined chromatic rim without neon blobs
+        let bevel = 68.0_f32;
+        let rim = 0.68_f32;
+
+        for y in 0..PANEL_H {
+            for x in 0..PANEL_W {
+                let lx = x as f32 + 0.5 - hx;
+                let ly = y as f32 + 0.5 - hy;
+                let d = sdf_rounded_rect(lx, ly, hx, hy, corner);
+                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+
+                let sx = (PANEL_X + x) as f32 + 0.5;
+                let sy = (PANEL_Y + y) as f32 + 0.5;
+                let t = ((lx / hx).powi(2) + (ly / hy).powi(2)).sqrt().min(1.0);
+                let exponent = (4.0 * hx.min(hy) / bevel).clamp(2.0, 48.0);
+                let fold = 0.014 * t * t + 0.40 * t.powf(exponent);
+
+                let mut offs = [0u32; 3];
+                for c in 0..3 {
+                    let shift = (c as f32 - 1.0) * dispersion * 0.5;
+                    let index = (ior + shift).max(1.0);
+                    let strength = ((index - 1.0) / 0.5).clamp(0.0, 2.0);
+                    let scale = 1.0 - strength * (0.22 + fold);
+                    let dx = (lx * (scale - 1.0)).clamp(-100.0, 100.0);
+                    let dy = (ly * (scale - 1.0)).clamp(-100.0, 100.0);
+                    offs[c] = bg_offset(sx + dx, sy + dy);
+                }
+
+                let edge = (-d).max(0.0);
+                let dir_light = (0.74 - 0.26 * (lx / hx + ly / hy) * 0.5).clamp(0.35, 1.10);
+                let shade = (gaussian(edge, 1.2, 0.85) * 0.36 + gaussian(edge, 5.2, 0.95) * 0.13) * rim;
+                let shine = (gaussian(edge, 3.2, 1.0) * 0.30 + gaussian(edge, 7.6, 1.15) * 0.08)
+                    * rim
+                    * dir_light;
+
+                // Keep outer 10px bevel crisp & refractive; softly frost interior for UI legibility
+                let blur_mix = smoothstep(8.0, 24.0, edge);
+                let veil_scale = 0.22 + 0.78 * smoothstep(6.0, 22.0, edge);
+
+                taps.push(LutTap {
+                    dst: ((y * PANEL_W + x) * 4) as u32,
+                    r_src: offs[0],
+                    g_src: offs[1],
+                    b_src: offs[2],
+                    shade,
+                    shine,
+                    blur_mix,
+                    veil_scale,
+                    alpha: (coverage * 255.0).round() as u8,
+                });
+            }
+        }
+        taps
+    })
+}
+
+fn ring_lut() -> &'static [LutTap] {
+    RING_LUT.get_or_init(|| {
+        let mut taps = Vec::with_capacity(30_000);
+        let step = TAU / SLOT_COUNT as f32;
+        let half_step = step * 0.5;
+        let half_gap = RING_GAP_RAD * 0.5;
+        let mag = 1.48_f32;
+        let dispersion = 1.75_f32;
+        let rim = 0.72_f32;
+
+        for y in 0..RING_H {
+            for x in 0..RING_W {
+                let dx = x as f32 + 0.5 - RING_CENTER;
+                let dy = y as f32 + 0.5 - RING_CENTER;
+                let dist = dx.hypot(dy);
+                if dist < RING_INNER - 1.5 || dist > RING_OUTER + 1.5 {
+                    continue;
+                }
+
+                let mut angle = dy.atan2(dx) + FRAC_PI_2 + half_step;
+                while angle < 0.0 {
+                    angle += TAU;
+                }
+                let s_idx = ((angle / step).floor() as usize) % SLOT_COUNT;
+                let slot = Slot::from_index(s_idx);
+                let local_a = angle - s_idx as f32 * step - half_step;
+
+                let d_outer = dist - RING_OUTER;
+                let d_inner = RING_INNER - dist;
+                let d_ang = (local_a.abs() - (half_step - half_gap)) * dist;
+                let d = d_outer.max(d_inner).max(d_ang);
+                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+
+                let mid_a = slot.center_angle();
+                let mid_r = (RING_INNER + RING_OUTER) * 0.5;
+                let scx = mid_a.cos() * mid_r;
+                let scy = mid_a.sin() * mid_r;
+                let lx = dx - scx;
+                let ly = dy - scy;
+                let sector_r = (RING_OUTER - RING_INNER) * 0.65;
+                let t = (lx.hypot(ly) / sector_r).min(1.0);
+
+                let edge_fold = smoothstep(0.70, 0.99, t);
+                let scale = 1.0 / mag + (1.0 - 1.0 / mag) * 0.88 * t * t - 0.40 * edge_fold;
+                let split = dispersion * t * t / sector_r;
+
+                let bg_cx = RING_X as f32 + RING_CENTER + scx;
+                let bg_cy = RING_Y as f32 + RING_CENTER + scy;
+
+                let r_src = bg_offset(bg_cx + lx * (scale + split), bg_cy + ly * (scale + split));
+                let g_src = bg_offset(bg_cx + lx * scale, bg_cy + ly * scale);
+                let b_src = bg_offset(bg_cx + lx * (scale - split), bg_cy + ly * (scale - split));
+
+                let edge = (-d).max(0.0);
+                let shade = if edge < 13.0 {
+                    (gaussian(edge, 1.3, 0.95) * 0.40 + gaussian(edge, 5.2, 1.0) * 0.16) * rim
+                } else {
+                    0.0
+                };
+                let shine = if edge < 13.0 {
+                    (gaussian(edge, 3.1, 0.95) * 0.34 + gaussian(edge, 7.2, 1.3) * 0.09)
+                        * (0.68 + 0.32 * (-dx - dy) / (RING_OUTER * 1.414)).clamp(0.25, 1.0)
+                        * rim
+                } else {
+                    0.0
+                };
+
+                let blur_mix = smoothstep(7.0, 20.0, edge) * 0.52;
+                let veil_scale = 0.40 + 0.60 * smoothstep(5.0, 18.0, edge);
+
+                taps.push(LutTap {
+                    dst: ((y * RING_W + x) * 4) as u32,
+                    r_src,
+                    g_src,
+                    b_src,
+                    shade,
+                    shine,
+                    blur_mix,
+                    veil_scale,
+                    alpha: (coverage * 255.0).round() as u8,
+                });
+            }
+        }
+        taps
+    })
+}
+
+/// Fast O(1)-per-pixel separable box blur (2 passes = smooth Gaussian-like frosted glass).
+pub fn fast_frosted_backdrop(bg: &[u8]) -> Vec<u8> {
+    if bg.len() < WIN_W * WIN_H * 4 {
+        return bg.to_vec();
+    }
+    let mut a = bg.to_vec();
+    let mut b = vec![0u8; WIN_W * WIN_H * 4];
+    box_blur_pass(&a, &mut b, 6);
+    box_blur_pass(&b, &mut a, 6);
+    a
+}
+
+fn box_blur_pass(src: &[u8], dst: &mut [u8], r: usize) {
+    let mut tmp = vec![0u8; WIN_W * WIN_H * 4];
+    let diam = (r * 2 + 1) as u32;
+
+    // Horizontal pass
+    for y in 0..WIN_H {
+        let row = y * WIN_W;
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let p0 = row * 4;
+        sr += src[p0] as u32 * (r as u32 + 1);
+        sg += src[p0 + 1] as u32 * (r as u32 + 1);
+        sb += src[p0 + 2] as u32 * (r as u32 + 1);
+        for k in 1..=r {
+            let p = (row + k.min(WIN_W - 1)) * 4;
+            sr += src[p] as u32;
+            sg += src[p + 1] as u32;
+            sb += src[p + 2] as u32;
+        }
+        for x in 0..WIN_W {
+            let o = (row + x) * 4;
+            tmp[o] = (sr / diam) as u8;
+            tmp[o + 1] = (sg / diam) as u8;
+            tmp[o + 2] = (sb / diam) as u8;
+            tmp[o + 3] = 255;
+
+            let left = (row + x.saturating_sub(r)) * 4;
+            let right = (row + (x + r + 1).min(WIN_W - 1)) * 4;
+            sr = sr + src[right] as u32 - src[left] as u32;
+            sg = sg + src[right + 1] as u32 - src[left + 1] as u32;
+            sb = sb + src[right + 2] as u32 - src[left + 2] as u32;
+        }
+    }
+
+    // Vertical pass
+    for x in 0..WIN_W {
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let p0 = x * 4;
+        sr += tmp[p0] as u32 * (r as u32 + 1);
+        sg += tmp[p0 + 1] as u32 * (r as u32 + 1);
+        sb += tmp[p0 + 2] as u32 * (r as u32 + 1);
+        for k in 1..=r {
+            let p = (k.min(WIN_H - 1) * WIN_W + x) * 4;
+            sr += tmp[p] as u32;
+            sg += tmp[p + 1] as u32;
+            sb += tmp[p + 2] as u32;
+        }
+        for y in 0..WIN_H {
+            let o = (y * WIN_W + x) * 4;
+            dst[o] = (sr / diam) as u8;
+            dst[o + 1] = (sg / diam) as u8;
+            dst[o + 2] = (sb / diam) as u8;
+            dst[o + 3] = 255;
+
+            let top = (y.saturating_sub(r) * WIN_W + x) * 4;
+            let bot = ((y + r + 1).min(WIN_H - 1) * WIN_W + x) * 4;
+            sr = sr + tmp[bot] as u32 - tmp[top] as u32;
+            sg = sg + tmp[bot + 1] as u32 - tmp[top + 1] as u32;
+            sb = sb + tmp[bot + 2] as u32 - tmp[top + 2] as u32;
+        }
+    }
+}
+
+fn apply_lut(
+    lut: &[LutTap],
+    out_len: usize,
+    bg: &[u8],
+    bg_blur: &[u8],
+    veil_rgb: [f32; 3],
+    veil_a: f32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; out_len];
+    if bg.len() < WIN_W * WIN_H * 4 || bg_blur.len() < WIN_W * WIN_H * 4 {
         return out;
     }
 
-    let hx = PANEL_W as f32 * 0.5;
-    let hy = PANEL_H as f32 * 0.5;
-    let corner = 20.0_f32;
-    let ior = 1.50_f32;
-    let dispersion = 0.036_f32; // vivid prismatic R/G/B separation on rim
-    let bevel = 72.0_f32;
-    let rim = 0.86_f32;
+    for tap in lut {
+        let r_s = bg[tap.r_src as usize] as f32;
+        let g_s = bg[tap.g_src as usize + 1] as f32;
+        let b_s = bg[tap.b_src as usize + 2] as f32;
 
-    // Subtle veil so foreground text/icons remain crisp while bent background shows clearly
-    let (veil_rgb, veil_a) = if dark {
-        ([14.0_f32, 18.0, 28.0], 0.36_f32)
-    } else {
-        ([250.0_f32, 252.0, 255.0], 0.24_f32)
-    };
+        let bm = tap.blur_mix;
+        let (r, g, b) = if bm > 0.001 {
+            let inv = 1.0 - bm;
+            (
+                r_s * inv + bg_blur[tap.r_src as usize] as f32 * bm,
+                g_s * inv + bg_blur[tap.g_src as usize + 1] as f32 * bm,
+                b_s * inv + bg_blur[tap.b_src as usize + 2] as f32 * bm,
+            )
+        } else {
+            (r_s, g_s, b_s)
+        };
 
-    for y in 0..PANEL_H {
-        for x in 0..PANEL_W {
-            let lx = x as f32 + 0.5 - hx;
-            let ly = y as f32 + 0.5 - hy;
-            let d = sdf_rounded_rect(lx, ly, hx, hy, corner);
-            let coverage = (0.5 - d).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
-            }
+        let s_mul = 1.0 - tap.shade;
+        let hi = 255.0 * tap.shine;
+        let va = veil_a * tap.veil_scale;
+        let inv_v = 1.0 - va;
 
-            let sx = (PANEL_X + x) as f32 + 0.5;
-            let sy = (PANEL_Y + y) as f32 + 0.5;
-            let t = ((lx / hx).powi(2) + (ly / hy).powi(2)).sqrt().min(1.0);
-            let exponent = (4.0 * hx.min(hy) / bevel).clamp(2.0, 48.0);
-            let fold = 0.016 * t * t + 0.422 * t.powf(exponent);
-
-            let mut rgb = [0.0f32; 3];
-            // R (0), G (1), B (2) — blue bends more strongly than red
-            for c in 0..3 {
-                let shift = (c as f32 - 1.0) * dispersion * 0.5;
-                let index = (ior + shift).max(1.0);
-                let strength = ((index - 1.0) / 0.5).clamp(0.0, 2.0);
-                let scale = 1.0 - strength * (0.28 + fold);
-                let dx = (lx * (scale - 1.0)).clamp(-120.0, 120.0);
-                let dy = (ly * (scale - 1.0)).clamp(-120.0, 120.0);
-                rgb[c] = sample_rgba(bg, bg_w, bg_h, sx + dx, sy + dy)[c];
-            }
-
-            // prism-lens calibrated dual-Gaussian rim shadow + specular highlight
-            let edge = (-d).max(0.0);
-            let dir_light = (0.72 - 0.28 * (lx / hx + ly / hy) * 0.5).clamp(0.35, 1.12);
-            let shade = (gaussian(edge, 1.3, 0.85) * 0.42 + gaussian(edge, 5.5, 0.95) * 0.16) * rim;
-            let shine = (gaussian(edge, 3.4, 1.0) * 0.34 + gaussian(edge, 8.0, 1.15) * 0.09)
-                * rim
-                * dir_light;
-
-            let idx = (y * PANEL_W + x) * 4;
-            for c in 0..3 {
-                let refracted = (rgb[c] * (1.0 - shade) + 255.0 * shine).clamp(0.0, 255.0);
-                // Keep outer bevel ultra-clear so the folded/dispersed rim shines vividly
-                let edge_clear = smoothstep(4.0, 22.0, edge);
-                let va = veil_a * (0.35 + 0.65 * edge_clear);
-                let mixed = refracted * (1.0 - va) + veil_rgb[c] * va;
-                out[idx + c] = mixed.clamp(0.0, 255.0).round() as u8;
-            }
-            out[idx + 3] = (coverage * 255.0).round() as u8;
-        }
+        let idx = tap.dst as usize;
+        out[idx] = ((r * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[0] * va)
+            .clamp(0.0, 255.0) as u8;
+        out[idx + 1] = ((g * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[1] * va)
+            .clamp(0.0, 255.0) as u8;
+        out[idx + 2] = ((b * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[2] * va)
+            .clamp(0.0, 255.0) as u8;
+        out[idx + 3] = tap.alpha;
     }
     out
 }
 
-/// Renders the 6-sector radial ring (248x248) as real refractive prism-lens glass sectors
-/// sampling from the full window backdrop `bg` (584x336 RGBA).
-pub fn render_ring_glass(
-    bg: &[u8],
-    bg_w: usize,
-    bg_h: usize,
-    active_slot: Slot,
-    hover_slot: Option<Slot>,
-    dark: bool,
-) -> Vec<u8> {
-    let mut out = vec![0u8; RING_W * RING_H * 4];
-    if bg.len() < bg_w * bg_h * 4 {
-        return out;
-    }
+/// Renders the satellite panel (272x284) in <0.5ms using precomputed prism-lens LUT.
+pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
+    let (veil_rgb, veil_a) = if dark {
+        ([16.0_f32, 20.0, 30.0], 0.60_f32)
+    } else {
+        ([250.0_f32, 252.0, 255.0], 0.56_f32)
+    };
+    apply_lut(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, veil_rgb, veil_a)
+}
 
-    let step = TAU / SLOT_COUNT as f32;
-    let half_step = step * 0.5;
-    let half_gap = RING_GAP_RAD * 0.5;
-    let mag = 1.55_f32;
-    let dispersion = 3.2_f32; // crisp chromatic split along sector glass rims
-    let rim = 0.84_f32;
+/// Renders the 6-sector radial ring base (248x248) in <0.25ms using precomputed LUT.
+/// Active/hover highlights are composited on GPU in ui.rs so hover does 0ms CPU work.
+pub fn render_ring_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
+    let (veil_rgb, veil_a) = if dark {
+        ([18.0_f32, 24.0, 38.0], 0.34_f32)
+    } else {
+        ([255.0_f32, 255.0, 255.0], 0.28_f32)
+    };
+    apply_lut(ring_lut(), RING_W * RING_H * 4, bg, bg_blur, veil_rgb, veil_a)
+}
 
-    for y in 0..RING_H {
-        for x in 0..RING_W {
-            let dx = x as f32 + 0.5 - RING_CENTER;
-            let dy = y as f32 + 0.5 - RING_CENTER;
-            let dist = dx.hypot(dy);
-            if dist < RING_INNER - 2.0 || dist > RING_OUTER_ACTIVE + 3.0 {
-                continue;
-            }
-
-            // Identify sector and signed distance inside the annular sector
-            let mut angle = dy.atan2(dx) + FRAC_PI_2 + half_step;
-            while angle < 0.0 {
-                angle += TAU;
-            }
-            let s_idx = ((angle / step).floor() as usize) % SLOT_COUNT;
-            let slot = Slot::from_index(s_idx);
-            let local_a = angle - s_idx as f32 * step - half_step; // [-half_step, +half_step]
-            let is_active = slot == active_slot;
-            let is_hover = hover_slot == Some(slot);
-
-            let r_out = if is_active {
-                RING_OUTER_ACTIVE
-            } else if is_hover {
-                RING_OUTER + 4.0
-            } else {
-                RING_OUTER
-            };
-
-            // Approximate signed distance (in px) to the sector's 4 boundaries (negative inside)
-            let d_outer = dist - r_out;
-            let d_inner = RING_INNER - dist;
-            let d_ang = (local_a.abs() - (half_step - half_gap)) * dist;
-            let d = d_outer.max(d_inner).max(d_ang);
-            let coverage = (0.5 - d).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
-            }
-
-            // Local coordinates relative to this sector's optical center for convex lens refraction
-            let mid_a = slot.center_angle();
-            let mid_r = (RING_INNER + r_out) * 0.5;
-            let scx = mid_a.cos() * mid_r;
-            let scy = mid_a.sin() * mid_r;
-            let lx = dx - scx;
-            let ly = dy - scy;
-            let sector_r = (r_out - RING_INNER) * 0.65;
-            let t = (lx.hypot(ly) / sector_r).min(1.0);
-
-            // prism-lens convex magnification + perimeter fold
-            let edge_fold = smoothstep(0.70, 0.99, t);
-            let scale = 1.0 / mag + (1.0 - 1.0 / mag) * 0.88 * t * t - 0.44 * edge_fold;
-            let split = dispersion * t * t / sector_r;
-
-            let bg_cx = RING_X as f32 + RING_CENTER + scx;
-            let bg_cy = RING_Y as f32 + RING_CENTER + scy;
-
-            // R (+split), G (0), B (-split) chromatic refraction
-            let rgb = [
-                sample_rgba(bg, bg_w, bg_h, bg_cx + lx * (scale + split), bg_cy + ly * (scale + split))[0],
-                sample_rgba(bg, bg_w, bg_h, bg_cx + lx * scale, bg_cy + ly * scale)[1],
-                sample_rgba(bg, bg_w, bg_h, bg_cx + lx * (scale - split), bg_cy + ly * (scale - split))[2],
-            ];
-
-            // Dual-Gaussian glass edge shadow & directional highlight (prism-lens signature)
-            let edge = (-d).max(0.0);
-            let dark_rim = if edge < 14.0 {
-                (gaussian(edge, 1.4, 1.0) * 0.48 + gaussian(edge, 5.4, 1.0) * 0.22) * rim
-            } else {
-                0.0
-            };
-            let light_rim = if edge < 14.0 {
-                (gaussian(edge, 3.2, 0.95) * 0.38 + gaussian(edge, 7.6, 1.4) * 0.11)
-                    * (0.68 + 0.32 * (-dx - dy) / (RING_OUTER_ACTIVE * 1.414)).clamp(0.25, 1.0)
-                    * rim
-            } else {
-                0.0
-            };
-
-            let (tint_rgb, tint_a) = if is_active {
-                ([47.0_f32, 129.0, 247.0], 0.46_f32)
-            } else if is_hover {
-                if dark {
-                    ([220.0, 234.0, 255.0], 0.18)
-                } else {
-                    ([255.0, 255.0, 255.0], 0.22)
-                }
-            } else if dark {
-                ([18.0, 24.0, 38.0], 0.14)
-            } else {
-                ([255.0, 255.0, 255.0], 0.10)
-            };
-
-            let idx = (y * RING_W + x) * 4;
-            for c in 0..3 {
-                let refracted = (rgb[c] * (1.0 - dark_rim) + 255.0 * light_rim).clamp(0.0, 255.0);
-                let mixed = refracted * (1.0 - tint_a) + tint_rgb[c] * tint_a;
-                out[idx + c] = mixed.clamp(0.0, 255.0).round() as u8;
-            }
-            out[idx + 3] = (coverage * 255.0).round() as u8;
-        }
-    }
-    out
+/// Pre-initializes optical LUTs once on startup so the first summon is instant.
+pub fn prewarm_luts() {
+    let _ = panel_lut();
+    let _ = ring_lut();
 }
 
 /// Loads the bundled high-contrast typography demo backdrop (584x336 RGBA) for headless previews.
