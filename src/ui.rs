@@ -494,6 +494,62 @@ pub fn sync_clipboard_now(tx: &mut Tx) {
     });
 }
 
+pub fn preload_thumbnails(handle: AppHandle<State>) {
+    let h_read = handle.clone();
+    let paths: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let paths_w = paths.clone();
+    h_read.update(move |s, _| {
+        let mut list = Vec::new();
+        for cap in s.captures.iter().take(6) {
+            list.push(PathBuf::from(&cap.path));
+        }
+        for clip in s.clipboard.iter().take(12) {
+            if clip.kind == ClipKind::Image {
+                let p = PathBuf::from(&clip.content);
+                if !list.contains(&p) {
+                    list.push(p);
+                }
+            }
+        }
+        if let Ok(mut g) = paths_w.lock() {
+            *g = list;
+        }
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let list = paths
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for p in list {
+            if let Some(rgba) = win_ops::decode_thumbnail_rgba(&p, 244, 82) {
+                let p2 = p.clone();
+                handle.update(move |s, _| {
+                    s.set_thumb_rgba(&p2, 244, 82, rgba);
+                });
+            }
+        }
+    });
+}
+
+pub fn sync_clipboard_image_async(handle: AppHandle<State>) {
+    std::thread::spawn(move || {
+        let out = storage::captures_dir().join(format!("clip-{}.png", storage::now_unix()));
+        if let Some(saved) = win_ops::save_clipboard_image(&out) {
+            let thumb = win_ops::decode_thumbnail_rgba(&saved, 244, 82);
+            handle.update(move |s, _| {
+                if let Some(rgba) = thumb {
+                    s.set_thumb_rgba(&saved, 244, 82, rgba);
+                }
+                let p_str = saved.to_string_lossy().into_owned();
+                if !s.clipboard.iter().any(|c| c.kind == ClipKind::Image && c.content == p_str) {
+                    s.add_capture(saved);
+                }
+            });
+        }
+    });
+}
+
 fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
     handle.update(|s, _| {
         s.capture_busy = true;
@@ -509,9 +565,15 @@ fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
         } else {
             win_ops::capture_region(&out)
         };
+        let thumb = result
+            .as_ref()
+            .and_then(|p| win_ops::decode_thumbnail_rgba(p, 244, 82));
         handle.update(move |s, _| {
             s.capture_busy = false;
             if let Some(path) = result {
+                if let Some(rgba) = thumb {
+                    s.set_thumb_rgba(&path, 244, 82, rgba);
+                }
                 s.add_capture(path);
             }
         });
@@ -561,6 +623,17 @@ fn spawn_paste_text(handle: AppHandle<State>, content: String) {
     });
 }
 
+fn spawn_paste_image(handle: AppHandle<State>, path: PathBuf) {
+    handle.update(|s, _| {
+        s.hover_slot = None;
+        s.hover_hint = None;
+    });
+    handle.hide();
+    std::thread::spawn(move || {
+        win_ops::paste_image_into_active_window(&path);
+    });
+}
+
 fn spawn_toggle_topmost(handle: AppHandle<State>) {
     std::thread::spawn(move || {
         if let Some(is_top) = win_ops::toggle_previous_window_topmost() {
@@ -570,13 +643,22 @@ fn spawn_toggle_topmost(handle: AppHandle<State>) {
 }
 
 fn spawn_eyedropper(handle: AppHandle<State>) {
+    handle.update(|s, _| {
+        s.hover_slot = None;
+        s.hover_hint = None;
+    });
+    handle.hide();
     std::thread::spawn(move || {
-        if let Some(hex_col) = win_ops::pick_cursor_color() {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let picked = win_ops::pick_cursor_color();
+        if let Some(hex_col) = picked {
             handle.update(move |s, tx| {
                 s.add_color(hex_col.clone());
                 tx.copy_rich(ClipboardContent::new(hex_col));
             });
         }
+        handle.open();
+        handle.focus();
     });
 }
 
@@ -756,7 +838,14 @@ fn history_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) ->
 
         if item.kind == ClipKind::Image {
             let path = PathBuf::from(&item.content);
-            let visual = if let Some(img) = s.thumbnail_for(&path) {
+            let visual = if let Some(px) = s.cached_thumb(&path) {
+                el().w_full()
+                    .h(72.0)
+                    .radius(9.0)
+                    .continuous_corners()
+                    .clip_rounded(9.0)
+                    .pixels_fit(px, SurfaceFit::Fill)
+            } else if let Some(img) = s.thumbnail_for(&path) {
                 el().w_full()
                     .h(72.0)
                     .radius(9.0)
@@ -777,9 +866,20 @@ fn history_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) ->
                 el().key(format!("clip-{id}"))
                     .w_full()
                     .cursor(Cursor::Pointer)
+                    .on_hover_change(|s: &mut State, inside, _| {
+                        if inside {
+                            s.hover_hint = Some("クリックで画像を貼り付け");
+                        } else if s.hover_hint == Some("クリックで画像を貼り付け") {
+                            s.hover_hint = None;
+                        }
+                    })
                     .on_press_tx(move |s: &mut State, tx| {
                         s.copied_id = Some(id);
-                        let _ = tx.open_path(&path);
+                        if let Some(h) = &h_paste {
+                            spawn_paste_image((**h).clone(), path.clone());
+                        } else {
+                            let _ = tx.open_path(&path);
+                        }
                     })
                     .on_secondary_press(move |_: &mut State, press, tx| {
                         open_clip_menu(&item_menu, press, tx);
@@ -1011,7 +1111,14 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
             .scroll(ScrollSpec::default());
         for cap in s.captures.iter().take(6) {
             let path = PathBuf::from(&cap.path);
-            let visual = if let Some(img) = s.thumbnail_for(&path) {
+            let visual = if let Some(px) = s.cached_thumb(&path) {
+                el().w_full()
+                    .h(82.0)
+                    .radius(9.0)
+                    .continuous_corners()
+                    .clip_rounded(9.0)
+                    .pixels_fit(px, SurfaceFit::Fill)
+            } else if let Some(img) = s.thumbnail_for(&path) {
                 el().w_full()
                     .h(82.0)
                     .radius(9.0)

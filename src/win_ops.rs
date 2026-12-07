@@ -85,6 +85,43 @@ pub fn paste_text_into_active_window(text: &str) {
     let _ = worker_call(&format!("PASTE|{b64}"));
 }
 
+/// Copies the PNG image at `path` to the Windows clipboard and sends Ctrl+V into the active window.
+pub fn paste_image_into_active_window(path: &Path) {
+    let _ = worker_call(&format!("PASTEIMG|{}", path.to_string_lossy()));
+}
+
+/// If the Windows clipboard currently contains an image, saves it as PNG to `out_path` and returns `Some(out_path)`.
+pub fn save_clipboard_image(out_path: &Path) -> Option<PathBuf> {
+    let resp = worker_call(&format!("CLIPIMG|{}", out_path.to_string_lossy()))?;
+    if resp == "OK" && out_path.exists() {
+        Some(out_path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Decodes `img_path` into a crisp cover-cropped RGBA thumbnail (`w x h`) via the warm worker in ~8ms.
+pub fn decode_thumbnail_rgba(img_path: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!("halo-thumb-{}.raw", std::process::id()));
+    let cmd = format!(
+        "THUMB|{}|{}|{}|{}",
+        img_path.to_string_lossy(),
+        tmp.to_string_lossy(),
+        w,
+        h
+    );
+    let resp = worker_call(&cmd)?;
+    if resp != "OK" {
+        return None;
+    }
+    let bytes = std::fs::read(&tmp).ok()?;
+    if bytes.len() == (w * h * 4) as usize {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 /// Runs Windows native offline WinRT OCR on the current clipboard image.
 pub fn ocr_clipboard_image() -> Option<String> {
     let script = r#"
@@ -147,6 +184,9 @@ pub fn pick_cursor_color() -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseSignal {
     Toggle,
+    ChargeStart,
+    ChargeStep(u8),
+    ChargeCancel,
     ClickOutside,
     Moved { x: i32, y: i32, w: i32, h: i32 },
 }
@@ -175,11 +215,17 @@ public class HaloMouse {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    public static bool IsHaloVisible() {
+        IntPtr h = FindWindow(null, "Halo");
+        return h != IntPtr.Zero && IsWindowVisible(h);
+    }
 
     public static void FixDpiDriftIfNeeded() {
         IntPtr h = FindWindow(null, "Halo");
@@ -187,14 +233,19 @@ public class HaloMouse {
         RECT r;
         if (!GetWindowRect(h, out r)) return;
         uint dpi = 96;
-        try { dpi = GetDpiForWindow(h); } catch {}
-        if (dpi < 72 || dpi > 480) dpi = 96;
+        try {
+            IntPtr mon = MonitorFromWindow(h, 2);
+            uint dx = 96, dy = 96;
+            if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 480) {
+                dpi = dx;
+            }
+        } catch {}
         int wantW = (int)Math.Round(584.0 * dpi / 96.0);
         int wantH = (int)Math.Round(336.0 * dpi / 96.0);
         int curW = r.Right - r.Left;
         int curH = r.Bottom - r.Top;
         if (Math.Abs(curW - wantW) > 4 || Math.Abs(curH - wantH) > 4) {
-            SetWindowPos(h, IntPtr.Zero, 0, 0, wantW, wantH, 0x0002 | 0x0004 | 0x0010);
+            SetWindowPos(h, IntPtr.Zero, 0, 0, wantW, wantH, 0x0002 | 0x0004 | 0x0010 | 0x0020);
         }
     }
 
@@ -240,6 +291,8 @@ public class HaloMouse {
 try { [HaloMouse]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
 
 $holdTicks = 0
+$charging = $false
+$chargeStep = 0
 $latched = $false
 $rockerLatched = $false
 $prevL = $false
@@ -252,36 +305,66 @@ while ($true) {
     $l = [HaloMouse]::IsDown(0x01)
     $r = [HaloMouse]::IsDown(0x02)
 
-    $fired = $false
     if ($m -or $x1 -or $x2) {
         if (-not $latched) {
             $holdTicks++
-            if ($holdTicks -ge 6) {
-                $latched = $true
-                $fired = $true
+            if (-not $charging) {
+                if ([HaloMouse]::IsHaloVisible()) {
+                    if ($holdTicks -ge 6) {
+                        $latched = $true
+                        [Console]::Out.WriteLine("TOGGLE")
+                        [Console]::Out.Flush()
+                    }
+                } else {
+                    if ($holdTicks -ge 2) {
+                        $charging = $true
+                        $chargeStep = 0
+                        $pos = [System.Windows.Forms.Cursor]::Position
+                        $wa = [System.Windows.Forms.Screen]::FromPoint($pos).WorkingArea
+                        [HaloMouse]::MoveToCursor($pos.X, $pos.Y, $wa.Left, $wa.Top, $wa.Right, $wa.Bottom)
+                        [Console]::Out.WriteLine("CHARGE_START")
+                        [Console]::Out.Flush()
+                    }
+                }
+            } else {
+                # Reveal 1 petal every 3 ticks (~48ms) while holding; once 6/6 blooms, latch open!
+                $wantStep = [Math]::Min(6, [int][Math]::Floor(($holdTicks - 2) / 3) + 1)
+                if ($wantStep -gt $chargeStep) {
+                    $chargeStep = $wantStep
+                    [Console]::Out.WriteLine("CHARGE|" + $chargeStep)
+                    [Console]::Out.Flush()
+                    if ($chargeStep -ge 6) {
+                        $latched = $true
+                        $charging = $false
+                    }
+                }
             }
         }
     } else {
+        if ($charging -and $chargeStep -lt 6) {
+            [Console]::Out.WriteLine("CHARGE_CANCEL")
+            [Console]::Out.Flush()
+        }
         $holdTicks = 0
+        $charging = $false
+        $chargeStep = 0
         $latched = $false
     }
 
     if ($r -and $l) {
         if (-not $rockerLatched) {
             $rockerLatched = $true
-            $fired = $true
+            $pos = [System.Windows.Forms.Cursor]::Position
+            $wa = [System.Windows.Forms.Screen]::FromPoint($pos).WorkingArea
+            [HaloMouse]::MoveToCursor($pos.X, $pos.Y, $wa.Left, $wa.Top, $wa.Right, $wa.Bottom)
+            [Console]::Out.WriteLine("TOGGLE")
+            [Console]::Out.Flush()
         }
     } else {
         $rockerLatched = $false
     }
 
-    if ($fired) {
-        $pos = [System.Windows.Forms.Cursor]::Position
-        $wa = [System.Windows.Forms.Screen]::FromPoint($pos).WorkingArea
-        [HaloMouse]::MoveToCursor($pos.X, $pos.Y, $wa.Left, $wa.Top, $wa.Right, $wa.Bottom)
-        [Console]::Out.WriteLine("TOGGLE")
-        [Console]::Out.Flush()
-    } elseif (($l -and -not $prevL) -or ($r -and -not $prevR)) {
+    if (($l -and -not $prevL) -or ($r -and -not $prevR)) {
         if (-not ($l -and $r)) {
             $pos = [System.Windows.Forms.Cursor]::Position
             if ([HaloMouse]::IsOutsideVisibleHalo($pos.X, $pos.Y)) {
@@ -330,6 +413,16 @@ while ($true) {
                 let t = line.trim();
                 if t == "TOGGLE" && enabled_reader.load(Ordering::Relaxed) {
                     on_signal(MouseSignal::Toggle);
+                } else if t == "CHARGE_START" && enabled_reader.load(Ordering::Relaxed) {
+                    on_signal(MouseSignal::ChargeStart);
+                } else if t == "CHARGE_CANCEL" && enabled_reader.load(Ordering::Relaxed) {
+                    on_signal(MouseSignal::ChargeCancel);
+                } else if let Some(step_s) = t.strip_prefix("CHARGE|") {
+                    if enabled_reader.load(Ordering::Relaxed) {
+                        if let Ok(step) = step_s.parse::<u8>() {
+                            on_signal(MouseSignal::ChargeStep(step));
+                        }
+                    }
                 } else if t == "OUTSIDE" {
                     on_signal(MouseSignal::ClickOutside);
                 } else if let Some(rest) = t.strip_prefix("MOVED|") {
@@ -487,6 +580,70 @@ public class HaloRegionForm : Form {
     }
 }
 
+public class HaloColorPickerForm : Form {
+    private Bitmap screenBmp;
+    private Point currPt;
+    public Color Picked { get; private set; }
+    public bool HasPicked { get; private set; }
+
+    public HaloColorPickerForm(Bitmap bmp, int left, int top, int width, int height) {
+        this.screenBmp = bmp;
+        this.FormBorderStyle = FormBorderStyle.None;
+        this.StartPosition = FormStartPosition.Manual;
+        this.Location = new Point(left, top);
+        this.Size = new Size(width, height);
+        this.TopMost = true;
+        this.ShowInTaskbar = false;
+        this.DoubleBuffered = true;
+        this.Cursor = Cursors.Cross;
+        this.KeyPreview = true;
+        var pos = Cursor.Position;
+        this.currPt = new Point(pos.X - left, pos.Y - top);
+
+        this.KeyDown += (s, e) => {
+            if (e.KeyCode == Keys.Escape) { this.DialogResult = DialogResult.Cancel; this.Close(); }
+        };
+        this.MouseMove += (s, e) => {
+            currPt = e.Location;
+            this.Invalidate();
+        };
+        this.MouseDown += (s, e) => {
+            if (e.Button == MouseButtons.Right) {
+                this.DialogResult = DialogResult.Cancel;
+                this.Close();
+                return;
+            }
+            if (e.Button == MouseButtons.Left) {
+                int px = Math.Max(0, Math.Min(screenBmp.Width - 1, e.X));
+                int py = Math.Max(0, Math.Min(screenBmp.Height - 1, e.Y));
+                this.Picked = screenBmp.GetPixel(px, py);
+                this.HasPicked = true;
+                this.DialogResult = DialogResult.OK;
+                this.Close();
+            }
+        };
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.DrawImageUnscaled(screenBmp, 0, 0);
+        int px = Math.Max(0, Math.Min(screenBmp.Width - 1, currPt.X));
+        int py = Math.Max(0, Math.Min(screenBmp.Height - 1, currPt.Y));
+        var col = screenBmp.GetPixel(px, py);
+        string hex = string.Format("#{0:X2}{1:X2}{2:X2}", col.R, col.G, col.B);
+        int bx = Math.Min(this.Width - 118, px + 18);
+        int by = Math.Min(this.Height - 40, py + 18);
+        using (var bg = new SolidBrush(Color.FromArgb(228, 20, 24, 34)))
+        using (var sw = new SolidBrush(col))
+        using (var fg = new SolidBrush(Color.White))
+        using (var font = new Font("Segoe UI", 9.5f, FontStyle.Bold)) {
+            g.FillRectangle(bg, bx, by, 108, 30);
+            g.FillEllipse(sw, bx + 7, by + 6, 18, 18);
+            g.DrawString(hex, font, fg, bx + 31, by + 6);
+        }
+    }
+}
+
 public class HaloBackdrop {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -498,10 +655,12 @@ public class HaloBackdrop {
     [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Auto)]
@@ -616,26 +775,99 @@ public class HaloBackdrop {
     }
 
     public static string PickColor() {
-        var pos = Cursor.Position;
-        using (var bmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb)) {
-            using (var g = Graphics.FromImage(bmp)) {
-                g.CopyFromScreen(pos.X, pos.Y, 0, 0, new Size(1, 1), CopyPixelOperation.SourceCopy);
+        int vx = GetSystemMetrics(76);
+        int vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78);
+        int vh = GetSystemMetrics(79);
+        if (vw <= 0 || vh <= 0) return "ERR";
+        using (var full = new Bitmap(vw, vh, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(full)) {
+                g.CopyFromScreen(vx, vy, 0, 0, new Size(vw, vh), CopyPixelOperation.SourceCopy);
             }
-            var c = bmp.GetPixel(0, 0);
-            return string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
+            using (var form = new HaloColorPickerForm(full, vx, vy, vw, vh)) {
+                if (form.ShowDialog() == DialogResult.OK && form.HasPicked) {
+                    var c = form.Picked;
+                    return string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
+                }
+                return "CANCEL";
+            }
         }
+    }
+
+    public static string PasteImage(string path) {
+        if (!File.Exists(path)) return "ERR";
+        using (var img = Image.FromFile(path)) {
+            Clipboard.SetImage(img);
+        }
+        Thread.Sleep(25);
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event(0x56, 0, 0, UIntPtr.Zero);
+        keybd_event(0x56, 0, 0x0002, UIntPtr.Zero);
+        keybd_event(0x11, 0, 0x0002, UIntPtr.Zero);
+        return "OK";
+    }
+
+    public static string SaveClipImage(string outPath) {
+        if (!Clipboard.ContainsImage()) return "NONE";
+        using (var img = Clipboard.GetImage()) {
+            if (img == null) return "NONE";
+            img.Save(outPath, ImageFormat.Png);
+        }
+        return "OK";
+    }
+
+    public static string DecodeThumb(string spec) {
+        string[] p = spec.Split('|');
+        if (p.Length != 4) return "ERR";
+        string inPath = p[0], outFile = p[1];
+        int tw = int.Parse(p[2]), th = int.Parse(p[3]);
+        if (!File.Exists(inPath) || tw <= 0 || th <= 0) return "ERR";
+        using (var src = new Bitmap(inPath))
+        using (var dst = new Bitmap(tw, th, PixelFormat.Format32bppArgb)) {
+            float sx = (float)tw / src.Width;
+            float sy = (float)th / src.Height;
+            float sc = Math.Max(sx, sy);
+            int dw = (int)Math.Round(src.Width * sc);
+            int dh = (int)Math.Round(src.Height * sc);
+            int ox = (tw - dw) / 2;
+            int oy = (th - dh) / 2;
+            using (var g = Graphics.FromImage(dst)) {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(src, ox, oy, dw, dh);
+            }
+            var data = dst.LockBits(new Rectangle(0, 0, tw, th), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int bytes = tw * th * 4;
+            byte[] bgra = new byte[bytes];
+            byte[] rgba = new byte[bytes];
+            Marshal.Copy(data.Scan0, bgra, 0, bytes);
+            dst.UnlockBits(data);
+            for (int i = 0; i < bytes; i += 4) {
+                rgba[i] = bgra[i + 2];
+                rgba[i + 1] = bgra[i + 1];
+                rgba[i + 2] = bgra[i];
+                rgba[i + 3] = 255;
+            }
+            File.WriteAllBytes(outFile, rgba);
+        }
+        return "OK";
     }
 
     public static string TogglePin() {
         IntPtr target = IntPtr.Zero;
         EnumWindows((h, l) => {
-            if (!IsWindowVisible(h)) return true;
+            if (!IsWindowVisible(h) || IsIconic(h)) return true;
+            int cloaked = 0;
+            try { if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true; } catch {}
+            int exStyle = GetWindowLong(h, -20);
+            if ((exStyle & 0x00000080) != 0) return true; // skip WS_EX_TOOLWINDOW
             int len = GetWindowTextLength(h);
             if (len == 0) return true;
             var sb = new StringBuilder(len + 1);
             GetWindowText(h, sb, sb.Capacity);
             string title = sb.ToString();
-            if (title == "Halo" || title == "Program Manager") return true;
+            if (title == "Halo" || title == "Program Manager" || title == "Default IME" || title == "Windows Input Experience") return true;
+            RECT r;
+            if (!GetWindowRect(h, out r) || (r.Right - r.Left) < 80 || (r.Bottom - r.Top) < 80) return true;
             target = h;
             return false;
         }, IntPtr.Zero);
@@ -661,6 +893,9 @@ while ($true) {
         switch ($cmd) {
             "MON"        { [Console]::Out.WriteLine([HaloBackdrop]::CaptureMonitor($arg)) }
             "PASTE"      { [Console]::Out.WriteLine([HaloBackdrop]::PasteBase64($arg)) }
+            "PASTEIMG"   { [Console]::Out.WriteLine([HaloBackdrop]::PasteImage($arg)) }
+            "CLIPIMG"    { [Console]::Out.WriteLine([HaloBackdrop]::SaveClipImage($arg)) }
+            "THUMB"      { [Console]::Out.WriteLine([HaloBackdrop]::DecodeThumb($arg)) }
             "SNAPFULL"   { [Console]::Out.WriteLine([HaloBackdrop]::SnapFull($arg)) }
             "SNAPREGION" { [Console]::Out.WriteLine([HaloBackdrop]::SnapRegion($arg)) }
             "PICKCOLOR"  { [Console]::Out.WriteLine([HaloBackdrop]::PickColor()) }

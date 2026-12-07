@@ -105,22 +105,22 @@ fn panel_lut() -> &'static [LutTap] {
 
                 let sx = (PANEL_X + x) as f32 + 0.5;
                 let sy = (PANEL_Y + y) as f32 + 0.5;
-                let t = ((lx / hx).powi(2) + (ly / hy).powi(2)).sqrt().min(1.0);
-                let exponent = (4.0 * hx.min(hy) / bevel).clamp(2.0, 48.0);
-                let fold = 0.014 * t * t + 0.40 * t.powf(exponent);
+                let edge = (-d).max(0.0);
+                // Follow the true RoundedRect SDF edge (no inscribed oval/circle seam inside the panel!)
+                let rim_t = (1.0 - (edge / 26.0).clamp(0.0, 1.0));
+                let fold = 0.24 * rim_t * rim_t * rim_t;
 
                 let mut offs = [0u32; 3];
                 for c in 0..3 {
                     let shift = (c as f32 - 1.0) * dispersion * 0.5;
                     let index = (ior + shift).max(1.0);
                     let strength = ((index - 1.0) / 0.5).clamp(0.0, 2.0);
-                    let scale = 1.0 - strength * (0.22 + fold);
-                    let dx = (lx * (scale - 1.0)).clamp(-100.0, 100.0);
-                    let dy = (ly * (scale - 1.0)).clamp(-100.0, 100.0);
+                    let scale = 1.0 - strength * (0.06 + fold);
+                    let dx = (lx * (scale - 1.0)).clamp(-64.0, 64.0);
+                    let dy = (ly * (scale - 1.0)).clamp(-64.0, 64.0);
                     offs[c] = bg_offset(sx + dx, sy + dy);
                 }
 
-                let edge = (-d).max(0.0);
                 let dir_light = (0.74 - 0.26 * (lx / hx + ly / hy) * 0.5).clamp(0.35, 1.10);
                 let shade = (gaussian(edge, 1.2, 0.85) * 0.36 + gaussian(edge, 5.2, 0.95) * 0.13) * rim;
                 let shine = (gaussian(edge, 3.2, 1.0) * 0.30 + gaussian(edge, 7.6, 1.15) * 0.08)

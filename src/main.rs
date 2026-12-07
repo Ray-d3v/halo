@@ -271,7 +271,6 @@ fn main() {
             borderless: true,
             transparent: true,
             always_on_top: true,
-            min_size: Some((584.0, 336.0)),
             ..Default::default()
         })
         .keep_running();
@@ -302,8 +301,9 @@ fn main() {
                 });
                 h_boot.open();
                 h_boot.focus();
-                spawn_ring_cascade(h_boot);
+                spawn_ring_cascade(h_boot.clone());
             }
+            ui::preload_thumbnails(h_boot);
         });
 
         let handle_for_shortcut = app.handle();
@@ -353,6 +353,39 @@ fn main() {
         let h_mouse = app.handle();
         win_ops::MouseWatcher::start(mouse_enabled.clone(), move |sig| match sig {
             win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
+            win_ops::MouseSignal::ChargeStart => {
+                let h_open = h_mouse.clone();
+                std::thread::spawn(move || {
+                    let snap = win_ops::capture_desktop_snapshot();
+                    h_open.update(move |s, tx| {
+                        if let Some(mon) = snap {
+                            s.set_desktop_snapshot(mon);
+                        }
+                        s.reveal_step = 1;
+                        ui::sync_clipboard_now(tx);
+                    });
+                    h_open.open();
+                    h_open.focus();
+                    ui::sync_clipboard_image_async(h_open);
+                });
+            }
+            win_ops::MouseSignal::ChargeStep(step) => {
+                h_mouse.update(move |s, _| {
+                    if s.reveal_step < step {
+                        s.reveal_step = step;
+                    }
+                });
+            }
+            win_ops::MouseSignal::ChargeCancel => {
+                if h_mouse.is_visible() {
+                    h_mouse.update(|s, _| {
+                        s.hover_slot = None;
+                        s.ring_cursor = None;
+                        s.hover_hint = None;
+                    });
+                    h_mouse.hide();
+                }
+            }
             win_ops::MouseSignal::Moved { x, y, w, h } => {
                 h_mouse.update(move |s, _| {
                     s.update_backdrop_for_window_rect(x, y, w, h);

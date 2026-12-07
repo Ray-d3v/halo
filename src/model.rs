@@ -264,6 +264,7 @@ pub struct State {
     pub core_luma: f32,
     pub core_light_bg: bool,
     last_lens_dark: Option<bool>,
+    thumb_cache: std::collections::HashMap<String, Pixels>,
     image_cache: Option<ImageCache>,
     next_id: u64,
 }
@@ -312,6 +313,7 @@ impl State {
             core_luma: 0.15,
             core_light_bg: false,
             last_lens_dark: None,
+            thumb_cache: std::collections::HashMap::new(),
             image_cache: None,
             next_id: 2,
         };
@@ -345,6 +347,19 @@ impl State {
 
     pub fn init_image_cache(&mut self, waker: Waker) {
         self.image_cache = Some(ImageCache::new(waker));
+    }
+
+    pub fn set_thumb_rgba(&mut self, path: &Path, w: u32, h: u32, rgba: Vec<u8>) {
+        if rgba.len() != (w * h * 4) as usize {
+            return;
+        }
+        let key = path.to_string_lossy().into_owned();
+        let px = self.thumb_cache.entry(key).or_insert_with(Pixels::new);
+        px.set(w, h, rgba);
+    }
+
+    pub fn cached_thumb(&self, path: &Path) -> Option<&Pixels> {
+        self.thumb_cache.get(path.to_string_lossy().as_ref())
     }
 
     pub fn thumbnail_for(&self, path: &Path) -> Option<Image> {
