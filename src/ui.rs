@@ -12,7 +12,8 @@ use rune::{
 
 use crate::icons;
 use crate::model::{
-    ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, apply_transform, hit_test_ring,
+    ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, UpdateNotice, apply_transform,
+    hit_test_ring,
 };
 use crate::storage;
 use crate::updater;
@@ -358,7 +359,10 @@ pub fn spawn_apply_update(handle: AppHandle<State>, download_url: String) {
                 handle.quit();
             }
             Err(_) => {
-                handle.update(|s, _| s.updating = false);
+                handle.update(|s, _| {
+                    s.updating = false;
+                    s.update_notice = UpdateNotice::Failed;
+                });
             }
         }
     });
@@ -994,6 +998,23 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             );
         }
         right_actions = right_actions.child(upd_btn);
+    } else if s.update_notice != UpdateNotice::Idle {
+        let (bg, fg, ic) = match s.update_notice {
+            UpdateNotice::Checking => (p.accent_soft, p.accent, &icons::UPDATE),
+            UpdateNotice::UpToDate => (c("#10b981").alpha(0.18), c("#10b981"), &icons::CHECK),
+            UpdateNotice::Failed => (c("#ef4444").alpha(0.18), c("#ef4444"), &icons::CLOSE),
+            UpdateNotice::Idle => unreachable!(),
+        };
+        right_actions = right_actions.child(
+            row()
+                .key("btn-update-status")
+                .size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .continuous_corners()
+                .fill(bg)
+                .child(icon(ic, 13.0).color(fg)),
+        );
     }
     right_actions = right_actions
         .child(icon_btn(

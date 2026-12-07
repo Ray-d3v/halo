@@ -206,6 +206,15 @@ pub fn classify_text(s: &str) -> ClipKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateNotice {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+}
+
 pub struct State {
     pub active_slot: Slot,
     pub hover_slot: Option<Slot>,
@@ -223,6 +232,7 @@ pub struct State {
     pub copied_id: Option<u64>,
     pub last_transform: Option<TransformOp>,
     pub available_update: Option<ReleaseInfo>,
+    pub update_notice: UpdateNotice,
     pub updating: bool,
     pub persist: bool,
     image_cache: Option<ImageCache>,
@@ -252,6 +262,7 @@ impl State {
             copied_id: None,
             last_transform: None,
             available_update: None,
+            update_notice: UpdateNotice::Idle,
             updating: false,
             persist: false,
             image_cache: None,

@@ -16,7 +16,7 @@ use rune::{
     WindowOptions,
 };
 
-use model::{Slot, State, ThemeMode};
+use model::{Slot, State, ThemeMode, UpdateNotice};
 
 static APP_HANDLE: OnceLock<Arc<AppHandle<State>>> = OnceLock::new();
 
@@ -74,18 +74,48 @@ fn toggle_window(handle: &AppHandle<State>) {
     }
 }
 
-fn spawn_update_check(handle: AppHandle<State>, delay_secs: u64, auto_apply: bool) {
+fn spawn_update_check(handle: AppHandle<State>, delay_secs: u64, interactive: bool) {
+    if interactive {
+        handle.open();
+        handle.focus();
+        handle.update(|s, _| s.update_notice = UpdateNotice::Checking);
+    }
     std::thread::spawn(move || {
         if delay_secs > 0 {
             std::thread::sleep(std::time::Duration::from_secs(delay_secs));
         }
-        if let Some(rel) = updater::check_latest_release() {
-            let url = rel.download_url.clone();
-            handle.update(move |s, _| {
-                s.available_update = Some(rel);
-            });
-            if auto_apply {
-                ui::spawn_apply_update(handle, url);
+        match updater::check_latest_release() {
+            updater::UpdateCheck::Available(rel) => {
+                let url = rel.download_url.clone();
+                handle.update(move |s, _| {
+                    s.update_notice = UpdateNotice::Idle;
+                    s.available_update = Some(rel);
+                });
+                if interactive {
+                    ui::spawn_apply_update(handle, url);
+                }
+            }
+            updater::UpdateCheck::UpToDate => {
+                if interactive {
+                    handle.update(|s, _| s.update_notice = UpdateNotice::UpToDate);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    handle.update(|s, _| {
+                        if s.update_notice == UpdateNotice::UpToDate {
+                            s.update_notice = UpdateNotice::Idle;
+                        }
+                    });
+                }
+            }
+            updater::UpdateCheck::Failed => {
+                if interactive {
+                    handle.update(|s, _| s.update_notice = UpdateNotice::Failed);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    handle.update(|s, _| {
+                        if s.update_notice == UpdateNotice::Failed {
+                            s.update_notice = UpdateNotice::Idle;
+                        }
+                    });
+                }
             }
         }
     });

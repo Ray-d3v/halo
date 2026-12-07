@@ -16,6 +16,13 @@ pub struct ReleaseInfo {
     pub download_url: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    Available(ReleaseInfo),
+    UpToDate,
+    Failed,
+}
+
 fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     let clean = tag.trim().trim_start_matches(['v', 'V']);
     let core = clean.split('-').next()?;
@@ -33,13 +40,13 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Queries GitHub Releases API for the latest release and returns it if newer than `CURRENT_VERSION`.
-pub fn check_latest_release() -> Option<ReleaseInfo> {
+/// Queries GitHub Releases API for the latest release and reports Available / UpToDate / Failed.
+pub fn check_latest_release() -> UpdateCheck {
     let script = format!(
         r#"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $headers = @{{ 'User-Agent' = 'halo-updater'; 'Accept' = 'application/vnd.github+json' }}
-$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/{REPO}/releases/latest' -Headers $headers -TimeoutSec 10
+$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/{REPO}/releases/latest' -Headers $headers -TimeoutSec 12
 if ($null -eq $rel) {{ exit 1 }}
 $asset = $rel.assets | Where-Object {{ $_.name -eq '{ASSET_NAME}' }} | Select-Object -First 1
 if ($null -eq $asset) {{ exit 2 }}
@@ -59,19 +66,24 @@ Write-Output ($rel.tag_name + '|' + $asset.browser_download_url)
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().ok()?;
+    let Ok(out) = cmd.output() else {
+        return UpdateCheck::Failed;
+    };
     if !out.status.success() {
-        return None;
+        return UpdateCheck::Failed;
     }
     let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let (tag, url) = line.split_once('|')?;
-    if !is_newer(CURRENT_VERSION, tag) {
-        return None;
+    let Some((tag, url)) = line.split_once('|') else {
+        return UpdateCheck::Failed;
+    };
+    if is_newer(CURRENT_VERSION, tag) {
+        UpdateCheck::Available(ReleaseInfo {
+            version: tag.trim().to_owned(),
+            download_url: url.trim().to_owned(),
+        })
+    } else {
+        UpdateCheck::UpToDate
     }
-    Some(ReleaseInfo {
-        version: tag.trim().to_owned(),
-        download_url: url.trim().to_owned(),
-    })
 }
 
 /// Downloads the release binary and spawns a detached helper that replaces the running exe and restarts Halo.
@@ -116,7 +128,7 @@ for ($i = 0; $i -lt 60; $i++) {{
     if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 200
+Start-Sleep -Milliseconds 250
 Move-Item -LiteralPath '{staging_str}' -Destination '{exe_str}' -Force
 Start-Process -FilePath '{exe_str}'
 "#
