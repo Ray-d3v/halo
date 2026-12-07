@@ -311,13 +311,8 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             }
         })
         .on_hover_change(move |s: &mut State, inside, _| {
-            if !inside {
-                if s.hover_slot.is_some() {
-                    s.hover_slot = None;
-                }
-                if s.ring_cursor.is_some() {
-                    s.ring_cursor = None;
-                }
+            if !inside && s.hover_slot.is_some() {
+                s.hover_slot = None;
             }
         })
         .on_press_tx(move |s: &mut State, tx| {
@@ -351,11 +346,7 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
         let pop_x = mid.cos() * pop;
         let pop_y = mid.sin() * pop;
 
-        let (pull_x, pull_y) = if is_hover {
-            magnetic_pull(scx, scy, s.ring_cursor, 8.5, 110.0)
-        } else {
-            magnetic_pull(scx, scy, s.ring_cursor, 3.8, 95.0)
-        };
+        let (pull_x, pull_y) = magnetic_pull(scx, scy, s.ring_cursor, 8.5, 320.0);
 
         let fg = if is_active {
             p.icon_accent_fg
@@ -373,7 +364,7 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             .key(format!("sector-tile-{idx}"))
             .absolute(ox + pop_x + pull_x, oy + pop_y + pull_y)
             .size(box_sz, box_sz)
-            .motion(Spring::new(0.46, 0.34));
+            .motion(Spring::new(0.42, 0.34));
 
         if has_backdrop {
             tile = tile.child(
@@ -420,10 +411,10 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
         ring = ring.child(tile);
     }
 
-    // Center drag core: soft matte hub with subtle magnetic jelly lean toward cursor
+    // Center drag core: soft matte hub with unified magnetic jelly lean toward cursor
     let core_d = 64.0;
     let core_base = RING_CENTER - core_d * 0.5;
-    let (core_px, core_py) = magnetic_pull(RING_CENTER, RING_CENTER, s.ring_cursor, 4.5, 115.0);
+    let (core_px, core_py) = magnetic_pull(RING_CENTER, RING_CENTER, s.ring_cursor, 6.5, 320.0);
     ring = ring.child(
         row()
             .key("ring-core")
@@ -432,7 +423,7 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             .center()
             .radius(core_d * 0.5)
             .fill(p.core)
-            .motion(Spring::new(0.50, 0.32))
+            .motion(Spring::new(0.46, 0.32))
             .window_drag()
             .child(
                 el().size(6.0, 6.0)
@@ -1554,7 +1545,22 @@ pub fn view_with_handle(
         .child(satellite_panel(s, p, dark, handle))
         .child(radial_ring(s, p, dark));
 
-    let mut root = el().key("halo-root").w_full().h_full();
+    let mut root = el()
+        .key("halo-root")
+        .w_full()
+        .h_full()
+        .on_pointer_move_local(move |s: &mut State, ev, _| {
+            let rx = ((ev.x - prism_optics::RING_X as f32) / 1.5).round() * 1.5;
+            let ry = ((ev.y - prism_optics::RING_Y as f32) / 1.5).round() * 1.5;
+            if s.ring_cursor != Some((rx, ry)) {
+                s.ring_cursor = Some((rx, ry));
+            }
+        })
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if !inside && s.ring_cursor.is_some() {
+                s.ring_cursor = None;
+            }
+        });
     if s.show_demo_backdrop {
         root = root.child(
             el().absolute(0.0, 0.0)
