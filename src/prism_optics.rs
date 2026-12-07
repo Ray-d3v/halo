@@ -17,9 +17,8 @@ pub const PANEL_H: usize = 284;
 
 pub const RING_X: usize = 316; // 20 + 272 + 24
 pub const RING_Y: usize = 44;  // (336 - 248) / 2
-pub const RING_W: usize = 248;
-pub const RING_H: usize = 248;
 pub const SECTOR_BOX: usize = 128;
+pub const CORE_BOX: usize = 64;
 
 const RING_CENTER: f32 = 124.0;
 const RING_INNER: f32 = 42.0;
@@ -54,6 +53,7 @@ struct LutTap {
 
 static PANEL_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
 static SECTOR_LUTS: OnceLock<[Vec<LutTap>; SLOT_COUNT]> = OnceLock::new();
+static CORE_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
 
 #[inline]
 fn gaussian(x: f32, center: f32, width: f32) -> f32 {
@@ -127,8 +127,8 @@ fn panel_lut() -> &'static [LutTap] {
                     * rim
                     * dir_light;
 
-                // Crystal-clear refractive & dispersive outer bevel; clean frosted interior for UI legibility
-                let blur_mix = smoothstep(5.0, 18.0, edge);
+                // Unified silky Gaussian frost across the entire panel with prismatic bevel rim
+                let blur_mix = 1.0_f32;
                 let veil_scale = 0.08 + 0.92 * smoothstep(6.0, 20.0, edge);
 
                 taps.push(LutTap {
@@ -229,7 +229,7 @@ fn sector_luts() -> &'static [Vec<LutTap>; SLOT_COUNT] {
                         0.0
                     };
 
-                    let blur_mix = smoothstep(5.0, 16.0, edge) * 0.68;
+                    let blur_mix = 1.0_f32;
                     let veil_scale = 0.10 + 0.90 * smoothstep(5.0, 16.0, edge);
 
                     taps.push(LutTap {
@@ -465,10 +465,77 @@ pub fn slice_desktop_region_bgra(
     Some(out)
 }
 
+fn core_lut() -> &'static [LutTap] {
+    CORE_LUT.get_or_init(|| {
+        let mut taps = Vec::with_capacity(CORE_BOX * CORE_BOX);
+        let half = CORE_BOX as f32 * 0.5;
+        let r_max = half - 1.0;
+        let bg_cx = RING_X as f32 + RING_CENTER;
+        let bg_cy = RING_Y as f32 + RING_CENTER;
+        let mag = 1.32_f32;
+        let dispersion = 1.4_f32;
+        let rim = 0.60_f32;
+
+        for y in 0..CORE_BOX {
+            for x in 0..CORE_BOX {
+                let lx = x as f32 + 0.5 - half;
+                let ly = y as f32 + 0.5 - half;
+                let dist = lx.hypot(ly);
+                let d = dist - r_max;
+                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let t = (dist / r_max).min(1.0);
+                let edge_fold = smoothstep(0.68, 0.99, t);
+                let scale = 1.0 / mag + (1.0 - 1.0 / mag) * 0.85 * t * t - 0.35 * edge_fold;
+                let split = dispersion * t * t / r_max;
+
+                let r_src = bg_offset(bg_cx + lx * (scale + split), bg_cy + ly * (scale + split));
+                let g_src = bg_offset(bg_cx + lx * scale, bg_cy + ly * scale);
+                let b_src = bg_offset(bg_cx + lx * (scale - split), bg_cy + ly * (scale - split));
+
+                let edge = (-d).max(0.0);
+                let shade = if edge < 11.0 {
+                    (gaussian(edge, 1.2, 0.9) * 0.36 + gaussian(edge, 4.8, 0.95) * 0.14) * rim
+                } else {
+                    0.0
+                };
+                let shine = if edge < 11.0 {
+                    (gaussian(edge, 3.0, 0.9) * 0.32 + gaussian(edge, 6.8, 1.2) * 0.08)
+                        * (0.68 + 0.32 * (-lx - ly) / (r_max * 1.414)).clamp(0.25, 1.0)
+                        * rim
+                } else {
+                    0.0
+                };
+
+                taps.push(LutTap {
+                    dst: ((y * CORE_BOX + x) * 4) as u32,
+                    r_src,
+                    g_src,
+                    b_src,
+                    shade,
+                    shine,
+                    blur_mix: 1.0,
+                    veil_scale: 1.0,
+                    alpha: (coverage * 255.0).round() as u8,
+                });
+            }
+        }
+        taps
+    })
+}
+
+/// Renders the circular center drag hub (64x64) in the same unified vibrant frosted glass.
+pub fn render_core_glass(bg: &[u8], bg_blur: &[u8]) -> Vec<u8> {
+    apply_lut_vibrant(core_lut(), CORE_BOX * CORE_BOX * 4, bg, bg_blur, 1.26, 1.0, 0.0)
+}
+
 /// Pre-initializes optical LUTs once on startup so the first summon is instant.
 pub fn prewarm_luts() {
     let _ = panel_lut();
     let _ = sector_luts();
+    let _ = core_lut();
 }
 
 /// Loads the bundled high-contrast typography demo backdrop (584x336 RGBA) for headless previews.

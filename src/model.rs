@@ -256,6 +256,7 @@ pub struct State {
     pub backdrop_px: Pixels,
     pub panel_lens_px: Pixels,
     pub sector_lens_px: [Pixels; SLOT_COUNT],
+    pub core_lens_px: Pixels,
     last_lens_dark: Option<bool>,
     image_cache: Option<ImageCache>,
     next_id: u64,
@@ -297,6 +298,7 @@ impl State {
             backdrop_px: Pixels::new(),
             panel_lens_px: Pixels::new(),
             sector_lens_px: std::array::from_fn(|_| Pixels::new()),
+            core_lens_px: Pixels::new(),
             last_lens_dark: None,
             image_cache: None,
             next_id: 2,
@@ -595,6 +597,12 @@ impl State {
                 tile,
             );
         }
+        let core = prism_optics::render_core_glass(bg, bg_blur);
+        self.core_lens_px.set(
+            prism_optics::CORE_BOX as u32,
+            prism_optics::CORE_BOX as u32,
+            core,
+        );
         self.last_lens_dark = Some(dark);
     }
 

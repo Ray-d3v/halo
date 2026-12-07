@@ -423,29 +423,37 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
         ring = ring.child(tile);
     }
 
-    // Center drag core: soft matte hub with unified magnetic jelly lean toward cursor
-    let core_d = 64.0;
+    // Center drag core: same unified vibrant Gaussian frosted glass with magnetic jelly lean
+    let core_d = prism_optics::CORE_BOX as f32;
     let core_base = RING_CENTER - core_d * 0.5;
     let (core_px, core_py) = magnetic_pull(RING_CENTER, RING_CENTER, s.ring_cursor, 6.5, 320.0);
+    let mut core_el = row()
+        .key("ring-core")
+        .absolute(core_base + core_px, core_base + core_py)
+        .size(core_d, core_d)
+        .center()
+        .radius(core_d * 0.5)
+        .motion(Spring::new(0.46, 0.32))
+        .window_drag();
+    if has_backdrop {
+        core_el = core_el.child(
+            el().absolute(0.0, 0.0)
+                .size(core_d, core_d)
+                .pixels_fit(&s.core_lens_px, SurfaceFit::Fill),
+        );
+    } else {
+        core_el = core_el.fill(p.core);
+    }
     ring = ring.child(
-        row()
-            .key("ring-core")
-            .absolute(core_base + core_px, core_base + core_py)
-            .size(core_d, core_d)
-            .center()
-            .radius(core_d * 0.5)
-            .fill(p.core)
-            .motion(Spring::new(0.46, 0.32))
-            .window_drag()
-            .child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(if s.pinned_window {
-                        p.accent
-                    } else {
-                        p.icon.alpha(0.55)
-                    }),
-            ),
+        core_el.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if s.pinned_window {
+                    p.accent
+                } else {
+                    p.icon.alpha(0.65)
+                }),
+        ),
     );
 
     ring
