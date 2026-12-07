@@ -330,6 +330,7 @@ fn main() {
                             return;
                         }
                         s.hover_slot = None;
+                        s.ring_cursor = None;
                         s.hover_hint = None;
                         s.commit_memo_editor();
                         h_hide.hide();

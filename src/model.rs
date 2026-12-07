@@ -229,6 +229,7 @@ pub enum UpdateNotice {
 pub struct State {
     pub active_slot: Slot,
     pub hover_slot: Option<Slot>,
+    pub ring_cursor: Option<(f32, f32)>,
     pub hover_hint: Option<&'static str>,
     pub theme: ThemeMode,
     pub clipboard: Vec<ClipItem>,
@@ -253,7 +254,7 @@ pub struct State {
     pub show_demo_backdrop: bool,
     pub backdrop_px: Pixels,
     pub panel_lens_px: Pixels,
-    pub ring_lens_px: Pixels,
+    pub sector_lens_px: [Pixels; SLOT_COUNT],
     last_lens_dark: Option<bool>,
     image_cache: Option<ImageCache>,
     next_id: u64,
@@ -264,6 +265,7 @@ impl State {
         let mut s = Self {
             active_slot: Slot::History,
             hover_slot: None,
+            ring_cursor: None,
             hover_hint: None,
             theme: ThemeMode::System,
             clipboard: Vec::new(),
@@ -292,7 +294,7 @@ impl State {
             show_demo_backdrop: false,
             backdrop_px: Pixels::new(),
             panel_lens_px: Pixels::new(),
-            ring_lens_px: Pixels::new(),
+            sector_lens_px: std::array::from_fn(|_| Pixels::new()),
             last_lens_dark: None,
             image_cache: None,
             next_id: 2,
@@ -563,12 +565,14 @@ impl State {
             prism_optics::PANEL_H as u32,
             panel,
         );
-        let ring = prism_optics::render_ring_glass(bg, bg_blur, dark);
-        self.ring_lens_px.set(
-            prism_optics::RING_W as u32,
-            prism_optics::RING_H as u32,
-            ring,
-        );
+        let sectors = prism_optics::render_ring_sectors(bg, bg_blur, dark);
+        for (i, tile) in sectors.into_iter().enumerate() {
+            self.sector_lens_px[i].set(
+                prism_optics::SECTOR_BOX as u32,
+                prism_optics::SECTOR_BOX as u32,
+                tile,
+            );
+        }
         self.last_lens_dark = Some(dark);
     }
 

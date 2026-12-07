@@ -1,7 +1,7 @@
 //! High-performance real background refraction & chromatic dispersion glass renderer
 //! using precomputed optical LUTs and fast O(1) separable frosted interior blur.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 use std::sync::OnceLock;
 
 use crate::model::{SLOT_COUNT, Slot};
@@ -19,11 +19,25 @@ pub const RING_X: usize = 316; // 20 + 272 + 24
 pub const RING_Y: usize = 44;  // (336 - 248) / 2
 pub const RING_W: usize = 248;
 pub const RING_H: usize = 248;
+pub const SECTOR_BOX: usize = 128;
 
 const RING_CENTER: f32 = 124.0;
 const RING_INNER: f32 = 42.0;
 const RING_OUTER: f32 = 104.0;
-const RING_GAP_RAD: f32 = 0.065;
+const RING_GAP_RAD: f32 = 0.085;
+const SECTOR_CORNER_R: f32 = 9.5;
+
+/// Top-left origin of a sector's local `SECTOR_BOX x SECTOR_BOX` tile in ring coordinates.
+pub fn sector_box_origin(slot: Slot) -> (f32, f32) {
+    let mid_a = slot.center_angle();
+    let mid_r = (RING_INNER + RING_OUTER) * 0.5;
+    let scx = RING_CENTER + mid_a.cos() * mid_r;
+    let scy = RING_CENTER + mid_a.sin() * mid_r;
+    (
+        (scx - SECTOR_BOX as f32 * 0.5).round(),
+        (scy - SECTOR_BOX as f32 * 0.5).round(),
+    )
+}
 
 #[derive(Clone, Copy)]
 struct LutTap {
@@ -39,7 +53,7 @@ struct LutTap {
 }
 
 static PANEL_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
-static RING_LUT: OnceLock<Vec<LutTap>> = OnceLock::new();
+static SECTOR_LUTS: OnceLock<[Vec<LutTap>; SLOT_COUNT]> = OnceLock::new();
 
 #[inline]
 fn gaussian(x: f32, center: f32, width: f32) -> f32 {
@@ -134,93 +148,105 @@ fn panel_lut() -> &'static [LutTap] {
     })
 }
 
-fn ring_lut() -> &'static [LutTap] {
-    RING_LUT.get_or_init(|| {
-        let mut taps = Vec::with_capacity(30_000);
+fn sector_luts() -> &'static [Vec<LutTap>; SLOT_COUNT] {
+    SECTOR_LUTS.get_or_init(|| {
         let step = TAU / SLOT_COUNT as f32;
         let half_step = step * 0.5;
         let half_gap = RING_GAP_RAD * 0.5;
         let mag = 1.28_f32;
         let dispersion = 0.75_f32;
         let rim = 0.48_f32;
+        let cr = SECTOR_CORNER_R;
 
-        for y in 0..RING_H {
-            for x in 0..RING_W {
-                let dx = x as f32 + 0.5 - RING_CENTER;
-                let dy = y as f32 + 0.5 - RING_CENTER;
-                let dist = dx.hypot(dy);
-                if dist < RING_INNER - 1.5 || dist > RING_OUTER + 1.5 {
-                    continue;
+        std::array::from_fn(|s_idx| {
+            let slot = Slot::from_index(s_idx);
+            let (ox, oy) = sector_box_origin(slot);
+            let mid_a = slot.center_angle();
+            let mid_r = (RING_INNER + RING_OUTER) * 0.5;
+            let scx = mid_a.cos() * mid_r;
+            let scy = mid_a.sin() * mid_r;
+            let sector_r = (RING_OUTER - RING_INNER) * 0.65;
+            let bg_cx = RING_X as f32 + RING_CENTER + scx;
+            let bg_cy = RING_Y as f32 + RING_CENTER + scy;
+
+            let mut taps = Vec::with_capacity(5_200);
+            for ly_px in 0..SECTOR_BOX {
+                for lx_px in 0..SECTOR_BOX {
+                    let rx = ox + lx_px as f32 + 0.5;
+                    let ry = oy + ly_px as f32 + 0.5;
+                    let dx = rx - RING_CENTER;
+                    let dy = ry - RING_CENTER;
+                    let dist = dx.hypot(dy);
+                    if dist < RING_INNER - 2.0 || dist > RING_OUTER + 2.0 {
+                        continue;
+                    }
+
+                    // Signed angular offset from this sector's center angle wrapped to [-PI, PI]
+                    let mut local_a = dy.atan2(dx) - mid_a;
+                    while local_a > std::f32::consts::PI {
+                        local_a -= TAU;
+                    }
+                    while local_a < -std::f32::consts::PI {
+                        local_a += TAU;
+                    }
+
+                    // Exact rounded-corner annular sector SDF (negative inside)
+                    let d_rad = (dist - RING_OUTER).max(RING_INNER - dist);
+                    let d_ang = (local_a.abs() - (half_step - half_gap)) * dist;
+                    let q_rad = d_rad + cr;
+                    let q_ang = d_ang + cr;
+                    let d = q_rad.max(0.0).hypot(q_ang.max(0.0)) + q_rad.max(q_ang).min(0.0) - cr;
+                    let coverage = (0.5 - d).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+
+                    let lx = dx - scx;
+                    let ly = dy - scy;
+                    let t = (lx.hypot(ly) / sector_r).min(1.0);
+
+                    let edge_fold = smoothstep(0.70, 0.99, t);
+                    let scale = 1.0 / mag + (1.0 - 1.0 / mag) * 0.88 * t * t - 0.40 * edge_fold;
+                    let split = dispersion * t * t / sector_r;
+
+                    let r_src =
+                        bg_offset(bg_cx + lx * (scale + split), bg_cy + ly * (scale + split));
+                    let g_src = bg_offset(bg_cx + lx * scale, bg_cy + ly * scale);
+                    let b_src =
+                        bg_offset(bg_cx + lx * (scale - split), bg_cy + ly * (scale - split));
+
+                    let edge = (-d).max(0.0);
+                    let shade = if edge < 13.0 {
+                        (gaussian(edge, 1.3, 0.95) * 0.40 + gaussian(edge, 5.2, 1.0) * 0.16) * rim
+                    } else {
+                        0.0
+                    };
+                    let shine = if edge < 13.0 {
+                        (gaussian(edge, 3.1, 0.95) * 0.34 + gaussian(edge, 7.2, 1.3) * 0.09)
+                            * (0.68 + 0.32 * (-dx - dy) / (RING_OUTER * 1.414)).clamp(0.25, 1.0)
+                            * rim
+                    } else {
+                        0.0
+                    };
+
+                    let blur_mix = 0.42 + 0.50 * smoothstep(4.0, 14.0, edge);
+                    let veil_scale = 0.62 + 0.38 * smoothstep(4.0, 14.0, edge);
+
+                    taps.push(LutTap {
+                        dst: ((ly_px * SECTOR_BOX + lx_px) * 4) as u32,
+                        r_src,
+                        g_src,
+                        b_src,
+                        shade,
+                        shine,
+                        blur_mix,
+                        veil_scale,
+                        alpha: (coverage * 255.0).round() as u8,
+                    });
                 }
-
-                let mut angle = dy.atan2(dx) + FRAC_PI_2 + half_step;
-                while angle < 0.0 {
-                    angle += TAU;
-                }
-                let s_idx = ((angle / step).floor() as usize) % SLOT_COUNT;
-                let slot = Slot::from_index(s_idx);
-                let local_a = angle - s_idx as f32 * step - half_step;
-
-                let d_outer = dist - RING_OUTER;
-                let d_inner = RING_INNER - dist;
-                let d_ang = (local_a.abs() - (half_step - half_gap)) * dist;
-                let d = d_outer.max(d_inner).max(d_ang);
-                let coverage = (0.5 - d).clamp(0.0, 1.0);
-                if coverage <= 0.0 {
-                    continue;
-                }
-
-                let mid_a = slot.center_angle();
-                let mid_r = (RING_INNER + RING_OUTER) * 0.5;
-                let scx = mid_a.cos() * mid_r;
-                let scy = mid_a.sin() * mid_r;
-                let lx = dx - scx;
-                let ly = dy - scy;
-                let sector_r = (RING_OUTER - RING_INNER) * 0.65;
-                let t = (lx.hypot(ly) / sector_r).min(1.0);
-
-                let edge_fold = smoothstep(0.70, 0.99, t);
-                let scale = 1.0 / mag + (1.0 - 1.0 / mag) * 0.88 * t * t - 0.40 * edge_fold;
-                let split = dispersion * t * t / sector_r;
-
-                let bg_cx = RING_X as f32 + RING_CENTER + scx;
-                let bg_cy = RING_Y as f32 + RING_CENTER + scy;
-
-                let r_src = bg_offset(bg_cx + lx * (scale + split), bg_cy + ly * (scale + split));
-                let g_src = bg_offset(bg_cx + lx * scale, bg_cy + ly * scale);
-                let b_src = bg_offset(bg_cx + lx * (scale - split), bg_cy + ly * (scale - split));
-
-                let edge = (-d).max(0.0);
-                let shade = if edge < 13.0 {
-                    (gaussian(edge, 1.3, 0.95) * 0.40 + gaussian(edge, 5.2, 1.0) * 0.16) * rim
-                } else {
-                    0.0
-                };
-                let shine = if edge < 13.0 {
-                    (gaussian(edge, 3.1, 0.95) * 0.34 + gaussian(edge, 7.2, 1.3) * 0.09)
-                        * (0.68 + 0.32 * (-dx - dy) / (RING_OUTER * 1.414)).clamp(0.25, 1.0)
-                        * rim
-                } else {
-                    0.0
-                };
-
-                let blur_mix = 0.42 + 0.50 * smoothstep(4.0, 14.0, edge);
-                let veil_scale = 0.62 + 0.38 * smoothstep(4.0, 14.0, edge);
-
-                taps.push(LutTap {
-                    dst: ((y * RING_W + x) * 4) as u32,
-                    r_src,
-                    g_src,
-                    b_src,
-                    shade,
-                    shine,
-                    blur_mix,
-                    veil_scale,
-                    alpha: (coverage * 255.0).round() as u8,
-                });
             }
-        }
-        taps
+            taps
+        })
     })
 }
 
@@ -359,15 +385,18 @@ pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
     apply_lut(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, veil_rgb, veil_a)
 }
 
-/// Renders the 6-sector radial ring base (248x248) in <0.25ms using precomputed LUT.
-/// Active/hover highlights are composited on GPU in ui.rs so hover does 0ms CPU work.
-pub fn render_ring_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
+/// Renders each of the 6 rounded radial sectors into its own `128x128` glass tile in ~0.25ms total
+/// so every sector can magnetically lean & bounce independently on GPU springs.
+pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], dark: bool) -> [Vec<u8>; SLOT_COUNT] {
     let (veil_rgb, veil_a) = if dark {
         ([24.0_f32, 28.0, 36.0], 0.60_f32)
     } else {
         ([248.0_f32, 250.0, 253.0], 0.64_f32)
     };
-    apply_lut(ring_lut(), RING_W * RING_H * 4, bg, bg_blur, veil_rgb, veil_a)
+    let luts = sector_luts();
+    std::array::from_fn(|i| {
+        apply_lut(&luts[i], SECTOR_BOX * SECTOR_BOX * 4, bg, bg_blur, veil_rgb, veil_a)
+    })
 }
 
 /// Slices and resamples window rect `(wx, wy, ww, wh)` from a full-monitor RGBA snapshot
@@ -410,7 +439,7 @@ pub fn slice_desktop_region(
 /// Pre-initializes optical LUTs once on startup so the first summon is instant.
 pub fn prewarm_luts() {
     let _ = panel_lut();
-    let _ = ring_lut();
+    let _ = sector_luts();
 }
 
 /// Loads the bundled high-contrast typography demo backdrop (584x336 RGBA) for headless previews.

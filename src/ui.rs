@@ -15,6 +15,7 @@ use crate::model::{
     ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, UpdateNotice, apply_transform,
     hit_test_ring,
 };
+use crate::prism_optics;
 use crate::prism_shader;
 use crate::storage;
 use crate::updater;
@@ -25,7 +26,8 @@ const RING_CENTER: f32 = RING_SIZE * 0.5;
 const RING_INNER: f32 = 42.0;
 const RING_OUTER: f32 = 104.0;
 const RING_OUTER_ACTIVE: f32 = 112.0;
-const RING_GAP_RAD: f32 = 0.065; // ~3.7 deg pure spacing gap, zero borders
+const RING_GAP_RAD: f32 = 0.085; // ~4.9 deg spacing gap for rounded pebbles, zero borders
+const SECTOR_CORNER_R: f32 = 9.5;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -148,79 +150,100 @@ fn slot_a11y_label(slot: Slot) -> &'static str {
     }
 }
 
-/// Builds a smooth annular sector polygon for radial slot `slot`.
+/// Builds a smooth rounded-corner annular sector polygon (`cr` px corner fillets).
 fn sector_path(cx: f32, cy: f32, r_in: f32, r_out: f32, a0: f32, a1: f32) -> Path {
-    const STEPS: usize = 24;
+    let cr = SECTOR_CORNER_R
+        .min((r_out - r_in) * 0.42)
+        .min((a1 - a0) * r_in * 0.42);
+    let r_out_c = r_out - cr;
+    let r_in_c = r_in + cr;
+    let da_out = (cr / r_out_c).clamp(-0.9, 0.9).asin();
+    let da_in = (cr / r_in_c).clamp(-0.9, 0.9).asin();
+
+    let a0_out = a0 + da_out;
+    let a1_out = a1 - da_out;
+    let a0_in = a0 + da_in;
+    let a1_in = a1 - da_in;
+
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(64);
+    let mut push_arc = |acx: f32, acy: f32, r: f32, start: f32, end: f32, steps: usize| {
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = start + (end - start) * t;
+            pts.push([acx + a.cos() * r, acy + a.sin() * r]);
+        }
+    };
+
+    // 1. Outer-start corner fillet (tangent from left radial wall `a0 - FRAC_PI_2` to outer arc `a0_out`)
+    let c1x = cx + a0_out.cos() * r_out_c;
+    let c1y = cy + a0_out.sin() * r_out_c;
+    push_arc(c1x, c1y, cr, a0 - FRAC_PI_2, a0_out, 6);
+
+    // 2. Main outer arc
+    push_arc(cx, cy, r_out, a0_out, a1_out, 16);
+
+    // 3. Outer-end corner fillet (from `a1_out` to right radial wall `a1 + FRAC_PI_2`)
+    let c2x = cx + a1_out.cos() * r_out_c;
+    let c2y = cy + a1_out.sin() * r_out_c;
+    push_arc(c2x, c2y, cr, a1_out, a1 + FRAC_PI_2, 6);
+
+    // 4. Inner-end corner fillet (from right radial wall `a1 + FRAC_PI_2` to inner arc `a1_in + PI`)
+    let c3x = cx + a1_in.cos() * r_in_c;
+    let c3y = cy + a1_in.sin() * r_in_c;
+    push_arc(c3x, c3y, cr, a1 + FRAC_PI_2, a1_in + std::f32::consts::PI, 6);
+
+    // 5. Main inner arc (reverse)
+    push_arc(cx, cy, r_in, a1_in, a0_in, 12);
+
+    // 6. Inner-start corner fillet (from `a0_in + PI` to left radial wall `a0 + 3*PI/2`)
+    let c4x = cx + a0_in.cos() * r_in_c;
+    let c4y = cy + a0_in.sin() * r_in_c;
+    push_arc(
+        c4x,
+        c4y,
+        cr,
+        a0_in + std::f32::consts::PI,
+        a0 + 3.0 * FRAC_PI_2,
+        6,
+    );
+
     let mut p = Path::new();
-    for i in 0..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let a = a0 + (a1 - a0) * t;
-        let pt = [cx + a.cos() * r_out, cy + a.sin() * r_out];
+    for (i, pt) in pts.into_iter().enumerate() {
         p = if i == 0 { p.move_to(pt) } else { p.line_to(pt) };
-    }
-    for i in (0..=STEPS).rev() {
-        let t = i as f32 / STEPS as f32;
-        let a = a0 + (a1 - a0) * t;
-        let pt = [cx + a.cos() * r_in, cy + a.sin() * r_in];
-        p = p.line_to(pt);
     }
     p.close()
 }
 
-fn build_ring_shape(s: &State, p: Palette) -> Shape {
-    let step = TAU / SLOT_COUNT as f32;
+/// Renders a single rounded sector in its local `128x128` tile coordinates for GPU overlays/fallback.
+fn build_single_sector_shape(
+    slot: Slot,
+    p: Palette,
+    is_active: bool,
+    is_hover: bool,
+    has_backdrop: bool,
+) -> Shape {
     let mut shape = Shape::new();
+    let box_sz = prism_optics::SECTOR_BOX as f32;
+    let (ox, oy) = prism_optics::sector_box_origin(slot);
+    let cx = RING_CENTER - ox;
+    let cy = RING_CENTER - oy;
 
-    // Soft ambient shadow silhouette under all 6 glass sectors
-    for slot in Slot::ALL {
-        let mid = slot.center_angle();
-        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
-        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
-        let r_out = if s.active_slot == slot {
-            RING_OUTER_ACTIVE
-        } else {
-            RING_OUTER
-        };
-        let shadow_path = sector_path(RING_CENTER, RING_CENTER + 4.5, RING_INNER, r_out, a0, a1);
-        shape = shape.fill_path(&shadow_path, p.shadow_contact.alpha(0.45));
-    }
+    let step = TAU / SLOT_COUNT as f32;
+    let mid = slot.center_angle();
+    let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
+    let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
 
-    // Two-layer liquid blue optical glow behind the active sector
-    let active_mid = -FRAC_PI_2 + s.active_slot.index() as f32 * step;
-    let glow_outer = sector_path(
-        RING_CENTER,
-        RING_CENTER,
-        RING_INNER - 3.0,
-        RING_OUTER_ACTIVE + 8.0,
-        active_mid - step * 0.5 + RING_GAP_RAD * 0.35,
-        active_mid + step * 0.5 - RING_GAP_RAD * 0.35,
-    );
-    let glow_inner = sector_path(
-        RING_CENTER,
-        RING_CENTER,
-        RING_INNER - 1.5,
-        RING_OUTER_ACTIVE + 4.0,
-        active_mid - step * 0.5 + RING_GAP_RAD * 0.45,
-        active_mid + step * 0.5 - RING_GAP_RAD * 0.45,
-    );
-    shape = shape
-        .fill_path(&glow_outer, p.accent.alpha(0.14))
-        .fill_path(&glow_inner, p.accent.alpha(0.24));
+    let path = sector_path(cx, cy, RING_INNER, RING_OUTER, a0, a1);
 
-    for slot in Slot::ALL {
-        let mid = slot.center_angle();
-        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
-        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
-        let is_active = s.active_slot == slot;
-        let is_hover = s.hover_slot == Some(slot);
-
-        let r_out = if is_active {
-            RING_OUTER_ACTIVE
+    if has_backdrop {
+        if is_active {
+            shape = shape.fill_path(&path, p.accent.alpha(0.84));
         } else if is_hover {
-            RING_OUTER + 4.0
-        } else {
-            RING_OUTER
-        };
+            shape = shape.fill_path(&path, p.hover);
+        }
+    } else {
+        let shadow_path = sector_path(cx, cy + 4.0, RING_INNER, RING_OUTER, a0, a1);
+        shape = shape.fill_path(&shadow_path, p.shadow_contact.alpha(0.42));
         let fill = if is_active {
             p.accent
         } else if is_hover {
@@ -228,82 +251,38 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
         } else {
             p.sector
         };
-
-        let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
         shape = shape.fill_path(&path, fill);
-
-        // Specular refractive rim sheen along the outer arc (no full border)
-        let rim = sector_path(
-            RING_CENTER,
-            RING_CENTER,
-            r_out - 2.2,
-            r_out,
-            a0 + 0.025,
-            a1 - 0.025,
-        );
-        shape = shape.fill_path(
-            &rim,
-            if is_active {
-                Color::WHITE.alpha(0.32)
-            } else {
-                p.sector_rim
-            },
-        );
     }
 
-    shape.view_box(RING_SIZE, RING_SIZE)
+    shape.view_box(box_sz, box_sz)
 }
 
-/// Lightweight GPU-only active/hover highlight layered over the refracted glass ring
-/// so hovering and clicking do 0ms of CPU pixel work and 0 texture uploads.
-fn build_ring_overlay(s: &State, p: Palette) -> Shape {
-    let mut shape = Shape::new();
-    let step = TAU / SLOT_COUNT as f32;
-
-    for slot in Slot::ALL {
-        let is_active = s.active_slot == slot;
-        let is_hover = s.hover_slot == Some(slot);
-        if !is_active && !is_hover {
-            continue;
-        }
-        let mid = slot.center_angle();
-        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
-        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
-        let r_out = if is_active {
-            RING_OUTER_ACTIVE
-        } else {
-            RING_OUTER + 3.0
-        };
-        let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
-        let fill = if is_active {
-            p.accent.alpha(0.86)
-        } else {
-            p.hover
-        };
-        shape = shape.fill_path(&path, fill);
-
-        let rim = sector_path(
-            RING_CENTER,
-            RING_CENTER,
-            r_out - 2.0,
-            r_out,
-            a0 + 0.025,
-            a1 - 0.025,
-        );
-        shape = shape.fill_path(
-            &rim,
-            if is_active {
-                Color::WHITE.alpha(0.24)
-            } else {
-                p.sector_rim
-            },
-        );
-    }
-
-    shape.view_box(RING_SIZE, RING_SIZE)
+/// Computes bounded magnetic pull `(dx, dy)` toward `cursor` so each sector leans
+/// playfully toward the cursor without chasing it all the way (jelly feel via GPU spring).
+fn magnetic_pull(
+    center_x: f32,
+    center_y: f32,
+    cursor: Option<(f32, f32)>,
+    max_pull: f32,
+    falloff: f32,
+) -> (f32, f32) {
+    let Some((mx, my)) = cursor else {
+        return (0.0, 0.0);
+    };
+    let vx = mx - center_x;
+    let vy = my - center_y;
+    let dist = vx.hypot(vy);
+    let weight = (-dist / falloff).exp();
+    let strength = max_pull * weight;
+    let scale = strength / (dist + 18.0);
+    (vx * scale, vy * scale)
 }
 
-fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
+fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
+    let has_backdrop = s.backdrop_rgba.is_some();
+    let box_sz = prism_optics::SECTOR_BOX as f32;
+    let mid_r = (RING_INNER + RING_OUTER) * 0.5;
+
     let mut ring = el()
         .key("radial-ring")
         .size(RING_SIZE, RING_SIZE)
@@ -316,30 +295,7 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
         .transition_motion(
             Curve::tween(0.28, Easing::EASE_OUT),
             Curve::tween(0.22, Easing::EASE_OUT),
-        );
-
-    if s.backdrop_rgba.is_some() {
-        ring = ring
-            .child(
-                el().absolute(0.0, 0.0)
-                    .size(RING_SIZE, RING_SIZE)
-                    .pixels_fit(&s.ring_lens_px, SurfaceFit::Fill),
-            )
-            .child(
-                canvas(build_ring_overlay(s, p))
-                    .absolute(0.0, 0.0)
-                    .size(RING_SIZE, RING_SIZE),
-            );
-    } else {
-        ring = ring.child(
-            canvas(build_ring_shape(s, p))
-                .absolute(0.0, 0.0)
-                .size(RING_SIZE, RING_SIZE)
-                .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle())),
-        );
-    }
-
-    ring = ring
+        )
         .on_pointer_move_local(move |s: &mut State, ev, _| {
             let dx = ev.x - RING_CENTER;
             let dy = ev.y - RING_CENTER;
@@ -347,10 +303,21 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
             if s.hover_slot != next {
                 s.hover_slot = next;
             }
+            // Quantize to 1.5px steps so magnetic jelly pull glides smoothly without micro-jitter
+            let qx = (ev.x / 1.5).round() * 1.5;
+            let qy = (ev.y / 1.5).round() * 1.5;
+            if s.ring_cursor != Some((qx, qy)) {
+                s.ring_cursor = Some((qx, qy));
+            }
         })
         .on_hover_change(move |s: &mut State, inside, _| {
-            if !inside && s.hover_slot.is_some() {
-                s.hover_slot = None;
+            if !inside {
+                if s.hover_slot.is_some() {
+                    s.hover_slot = None;
+                }
+                if s.ring_cursor.is_some() {
+                    s.ring_cursor = None;
+                }
             }
         })
         .on_press_tx(move |s: &mut State, tx| {
@@ -363,18 +330,33 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
             }
         });
 
-    // Place 6 crisp icons at polar sector centers (zero text labels)
+    // 6 independent rounded glass pebbles with underdamped magnetic jelly spring physics
     for slot in Slot::ALL {
+        let idx = slot.index();
         let is_active = s.active_slot == slot;
         let is_hover = s.hover_slot == Some(slot);
         let mid = slot.center_angle();
-        let r = if is_active {
-            (RING_INNER + RING_OUTER_ACTIVE) * 0.5
+        let (ox, oy) = prism_optics::sector_box_origin(slot);
+        let scx = RING_CENTER + mid.cos() * mid_r;
+        let scy = RING_CENTER + mid.sin() * mid_r;
+
+        // Active sector gently blooms outward; hovered & nearby sectors lean toward cursor
+        let pop = if is_active {
+            6.5
+        } else if is_hover {
+            2.5
         } else {
-            (RING_INNER + RING_OUTER) * 0.5
+            0.0
         };
-        let ix = RING_CENTER + mid.cos() * r - 11.0;
-        let iy = RING_CENTER + mid.sin() * r - 11.0;
+        let pop_x = mid.cos() * pop;
+        let pop_y = mid.sin() * pop;
+
+        let (pull_x, pull_y) = if is_hover {
+            magnetic_pull(scx, scy, s.ring_cursor, 8.5, 110.0)
+        } else {
+            magnetic_pull(scx, scy, s.ring_cursor, 3.8, 95.0)
+        };
+
         let fg = if is_active {
             p.icon_accent_fg
         } else if is_hover {
@@ -383,17 +365,47 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
             p.icon
         };
 
-        ring = ring.child(
+        // Icon centered inside this sector's 128x128 local tile
+        let icon_x = (scx - ox) - 11.0;
+        let icon_y = (scy - oy) - 11.0;
+
+        let mut tile = el()
+            .key(format!("sector-tile-{idx}"))
+            .absolute(ox + pop_x + pull_x, oy + pop_y + pull_y)
+            .size(box_sz, box_sz)
+            .motion(Spring::new(0.46, 0.34));
+
+        if has_backdrop {
+            tile = tile.child(
+                el().absolute(0.0, 0.0)
+                    .size(box_sz, box_sz)
+                    .pixels_fit(&s.sector_lens_px[idx], SurfaceFit::Fill),
+            );
+            if is_active || is_hover {
+                tile = tile.child(
+                    canvas(build_single_sector_shape(slot, p, is_active, is_hover, true))
+                        .absolute(0.0, 0.0)
+                        .size(box_sz, box_sz),
+                );
+            }
+        } else {
+            tile = tile.child(
+                canvas(build_single_sector_shape(slot, p, is_active, is_hover, false))
+                    .absolute(0.0, 0.0)
+                    .size(box_sz, box_sz),
+            );
+        }
+
+        tile = tile.child(
             row()
-                .key(format!("slot-{}", slot.index()))
+                .key(format!("slot-{idx}"))
                 .role("button")
                 .label(slot_a11y_label(slot))
-                .absolute(ix, iy)
+                .absolute(icon_x, icon_y)
                 .size(22.0, 22.0)
                 .center()
                 .cursor(Cursor::Pointer)
-                .motion(Spring::new(0.82, 0.28))
-                .press_scale(0.88)
+                .press_scale(0.86)
                 .press_motion(press_in(), press_out())
                 .on_press_tx(move |s: &mut State, tx| {
                     s.commit_memo_editor();
@@ -404,24 +416,32 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
                 })
                 .child(icon(slot_icon(slot), 19.0).color(fg)),
         );
+
+        ring = ring.child(tile);
     }
 
-    // Center drag core: translucent floating hub (zero borders, drag anywhere inside)
-    let core_d = 66.0;
-    let core_pos = RING_CENTER - core_d * 0.5;
+    // Center drag core: soft matte hub with subtle magnetic jelly lean toward cursor
+    let core_d = 64.0;
+    let core_base = RING_CENTER - core_d * 0.5;
+    let (core_px, core_py) = magnetic_pull(RING_CENTER, RING_CENTER, s.ring_cursor, 4.5, 115.0);
     ring = ring.child(
         row()
             .key("ring-core")
-            .absolute(core_pos, core_pos)
+            .absolute(core_base + core_px, core_base + core_py)
             .size(core_d, core_d)
             .center()
             .radius(core_d * 0.5)
             .fill(p.core)
+            .motion(Spring::new(0.50, 0.32))
             .window_drag()
             .child(
                 el().size(6.0, 6.0)
                     .radius(3.0)
-                    .fill(if s.pinned_window { p.accent } else { p.icon.alpha(0.55) }),
+                    .fill(if s.pinned_window {
+                        p.accent
+                    } else {
+                        p.icon.alpha(0.55)
+                    }),
             ),
     );
 
