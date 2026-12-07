@@ -87,12 +87,15 @@ fn spawn_update_check(handle: AppHandle<State>, delay_secs: u64, interactive: bo
         match updater::check_latest_release() {
             updater::UpdateCheck::Available(rel) => {
                 let url = rel.download_url.clone();
+                let ver = rel.version.clone();
                 handle.update(move |s, _| {
-                    s.update_notice = UpdateNotice::Idle;
                     s.available_update = Some(rel);
+                    if !interactive {
+                        s.update_notice = UpdateNotice::Idle;
+                    }
                 });
                 if interactive {
-                    ui::spawn_apply_update(handle, url);
+                    ui::spawn_apply_update(handle, ver, url);
                 }
             }
             updater::UpdateCheck::UpToDate => {
@@ -253,6 +256,27 @@ fn main() {
 
         // Background GitHub Releases update check 3s after launch
         spawn_update_check(app.handle(), 3, false);
+
+        // If relaunched right after an auto-update, briefly show confirmation banner
+        if std::env::args().any(|a| a == "--updated") {
+            let h_done = app.handle();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                h_done.open();
+                h_done.focus();
+                h_done.update(|s, _| {
+                    s.update_notice = UpdateNotice::Updated {
+                        version: format!("v{}", updater::CURRENT_VERSION),
+                    };
+                });
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                h_done.update(|s, _| {
+                    if matches!(s.update_notice, UpdateNotice::Updated { .. }) {
+                        s.update_notice = UpdateNotice::Idle;
+                    }
+                });
+            });
+        }
     }
 
     // Mouse-only summon & click-outside auto-hide watcher
@@ -263,12 +287,16 @@ fn main() {
             win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
             win_ops::MouseSignal::ClickOutside => {
                 if h_mouse.is_visible() {
-                    h_mouse.update(|s, _| {
+                    let h_hide = h_mouse.clone();
+                    h_mouse.update(move |s, _| {
+                        if s.updating || s.update_notice == UpdateNotice::Checking {
+                            return;
+                        }
                         s.hover_slot = None;
                         s.hover_hint = None;
                         s.commit_memo_editor();
+                        h_hide.hide();
                     });
-                    h_mouse.hide();
                 }
             }
         })

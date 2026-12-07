@@ -206,11 +206,21 @@ pub fn classify_text(s: &str) -> ClipKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateNotice {
     #[default]
     Idle,
     Checking,
+    Downloading {
+        version: String,
+        percent: u8,
+    },
+    Restarting {
+        version: String,
+    },
+    Updated {
+        version: String,
+    },
     UpToDate,
     Failed,
 }

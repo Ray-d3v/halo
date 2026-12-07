@@ -368,18 +368,47 @@ fn spawn_eyedropper(handle: AppHandle<State>) {
     });
 }
 
-pub fn spawn_apply_update(handle: AppHandle<State>, download_url: String) {
-    handle.update(|s, _| s.updating = true);
+pub fn spawn_apply_update(handle: AppHandle<State>, version: String, download_url: String) {
+    let ver_init = version.clone();
+    handle.update(move |s, _| {
+        s.updating = true;
+        s.update_notice = UpdateNotice::Downloading {
+            version: ver_init,
+            percent: 0,
+        };
+    });
     std::thread::spawn(move || {
-        match updater::download_and_spawn_swap(&download_url) {
+        let h_prog = handle.clone();
+        let ver_prog = version.clone();
+        let res = updater::download_and_spawn_swap(&download_url, move |pct| {
+            let v = ver_prog.clone();
+            h_prog.update(move |s, _| {
+                s.update_notice = UpdateNotice::Downloading {
+                    version: v,
+                    percent: pct,
+                };
+            });
+        });
+        match res {
             Ok(()) => {
-                handle.update(|s, _| s.commit_memo_editor());
+                let v = version.clone();
+                handle.update(move |s, _| {
+                    s.update_notice = UpdateNotice::Restarting { version: v };
+                    s.commit_memo_editor();
+                });
+                std::thread::sleep(std::time::Duration::from_millis(650));
                 handle.quit();
             }
             Err(_) => {
                 handle.update(|s, _| {
                     s.updating = false;
                     s.update_notice = UpdateNotice::Failed;
+                });
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                handle.update(|s, _| {
+                    if s.update_notice == UpdateNotice::Failed {
+                        s.update_notice = UpdateNotice::Idle;
+                    }
                 });
             }
         }
@@ -1028,14 +1057,108 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(swatches)
 }
 
+fn update_banner(s: &State, p: Palette) -> Option<El> {
+    let (label, fg, bg, ic, progress) = match &s.update_notice {
+        UpdateNotice::Idle => return None,
+        UpdateNotice::Checking => (
+            "アップデート確認中...".to_owned(),
+            p.accent,
+            p.accent_soft,
+            &icons::UPDATE,
+            None,
+        ),
+        UpdateNotice::Downloading { version, percent } => (
+            format!("{version} を更新中  {percent}%"),
+            p.accent,
+            p.accent_soft,
+            &icons::UPDATE,
+            Some(*percent),
+        ),
+        UpdateNotice::Restarting { version } => (
+            format!("{version} を適用・再起動中..."),
+            p.accent,
+            p.accent_soft,
+            &icons::UPDATE,
+            Some(100),
+        ),
+        UpdateNotice::Updated { version } => (
+            format!("{version} に更新しました"),
+            c("#10b981"),
+            c("#10b981").alpha(0.16),
+            &icons::CHECK,
+            None,
+        ),
+        UpdateNotice::UpToDate => (
+            format!("最新です (v{})", updater::CURRENT_VERSION),
+            c("#10b981"),
+            c("#10b981").alpha(0.16),
+            &icons::CHECK,
+            None,
+        ),
+        UpdateNotice::Failed => (
+            "更新に失敗しました".to_owned(),
+            c("#ef4444"),
+            c("#ef4444").alpha(0.16),
+            &icons::CLOSE,
+            None,
+        ),
+    };
+
+    let mut strip = col()
+        .key("update-banner")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(bg)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(ic, 13.0).color(fg))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(11.5, 520.0))
+                        .color(fg)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+
+    if let Some(pct) = progress {
+        let bar_w = 224.0 * (pct as f32 / 100.0).clamp(0.04, 1.0);
+        strip = strip.child(
+            el().w_full()
+                .h(3.0)
+                .radius(1.5)
+                .fill(fg.alpha(0.22))
+                .child(
+                    el().key("update-bar")
+                        .w(bar_w)
+                        .h(3.0)
+                        .radius(1.5)
+                        .fill(fg)
+                        .motion(motion::SNAPPY),
+                ),
+        );
+    }
+
+    Some(strip)
+}
+
 fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
     let mut right_actions = row().gap(4.0).center_y();
     if let (Some(rel), Some(h_upd)) = (s.available_update.clone(), handle.clone()) {
         let url = rel.download_url.clone();
+        let ver = rel.version.clone();
         let mut upd_btn = row()
             .key("btn-update")
             .role("button")
-            .label("Install update")
+            .label("アップデート")
             .size(26.0, 26.0)
             .center()
             .radius(7.0)
@@ -1058,7 +1181,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             })
             .on_press(move |s: &mut State| {
                 if !s.updating {
-                    spawn_apply_update((*h_upd).clone(), url.clone());
+                    spawn_apply_update((*h_upd).clone(), ver.clone(), url.clone());
                 }
             });
         if !s.updating {
@@ -1070,23 +1193,6 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             );
         }
         right_actions = right_actions.child(upd_btn);
-    } else if s.update_notice != UpdateNotice::Idle {
-        let (bg, fg, ic) = match s.update_notice {
-            UpdateNotice::Checking => (p.accent_soft, p.accent, &icons::UPDATE),
-            UpdateNotice::UpToDate => (c("#10b981").alpha(0.18), c("#10b981"), &icons::CHECK),
-            UpdateNotice::Failed => (c("#ef4444").alpha(0.18), c("#ef4444"), &icons::CLOSE),
-            UpdateNotice::Idle => unreachable!(),
-        };
-        right_actions = right_actions.child(
-            row()
-                .key("btn-update-status")
-                .size(26.0, 26.0)
-                .center()
-                .radius(7.0)
-                .continuous_corners()
-                .fill(bg)
-                .child(icon(ic, 13.0).color(fg)),
-        );
     }
     right_actions = right_actions
         .child(icon_btn(
@@ -1172,7 +1278,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
         .w(272.0)
         .h(284.0)
         .padding(14.0)
-        .gap(12.0)
+        .gap(10.0)
         .radius(18.0)
         .continuous_corners()
         .clip_rounded(18.0)
@@ -1180,6 +1286,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
         .box_shadow(Shadow::core_animation(0.0, 16.0, 36.0, p.shadow_ambient))
         .child(header)
+        .children(update_banner(s, p))
         .child(body)
 }
 

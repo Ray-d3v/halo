@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -86,8 +87,12 @@ Write-Output ($rel.tag_name + '|' + $asset.browser_download_url)
     }
 }
 
-/// Downloads the release binary and spawns a detached helper that replaces the running exe and restarts Halo.
-pub fn download_and_spawn_swap(download_url: &str) -> Result<(), String> {
+/// Downloads the release binary while streaming real-time progress (0..=100),
+/// then spawns a detached helper that replaces the running exe and restarts Halo with `--updated`.
+pub fn download_and_spawn_swap(
+    download_url: &str,
+    mut on_progress: impl FnMut(u8),
+) -> Result<(), String> {
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_str = current_exe.to_string_lossy().replace('\'', "''");
     let url_str = download_url.replace('\'', "''");
@@ -99,9 +104,39 @@ pub fn download_and_spawn_swap(download_url: &str) -> Result<(), String> {
     let dl_script = format!(
         r#"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -Uri '{url_str}' -OutFile '{staging_str}' -Headers @{{ 'User-Agent' = 'halo-updater' }} -UseBasicParsing -TimeoutSec 120
+$req = [System.Net.HttpWebRequest]::Create('{url_str}')
+$req.UserAgent = 'halo-updater'
+$req.AllowAutoRedirect = $true
+$req.Timeout = 30000
+$resp = $req.GetResponse()
+$total = $resp.ContentLength
+$inStream = $resp.GetResponseStream()
+$outStream = [System.IO.File]::Create('{staging_str}')
+$buf = New-Object byte[] 65536
+$readTotal = [long]0
+$lastPct = -1
+try {{
+    while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{
+        $outStream.Write($buf, 0, $n)
+        $readTotal += $n
+        if ($total -gt 0) {{
+            $pct = [int][Math]::Floor(($readTotal * 100.0) / $total)
+            if ($pct -gt 100) {{ $pct = 100 }}
+            if ($pct -ne $lastPct) {{
+                $lastPct = $pct
+                [Console]::Out.WriteLine("PCT:$pct")
+                [Console]::Out.Flush()
+            }}
+        }}
+    }}
+}} finally {{
+    $outStream.Dispose()
+    $inStream.Dispose()
+    $resp.Dispose()
+}}
 if (-not (Test-Path '{staging_str}') -or ((Get-Item '{staging_str}').Length -lt 1048576)) {{ exit 1 }}
-Write-Output 'DOWNLOADED'
+[Console]::Out.WriteLine("DOWNLOADED")
+[Console]::Out.Flush()
 "#
     );
 
@@ -113,12 +148,29 @@ Write-Output 'DOWNLOADED'
         "Bypass",
         "-Command",
         &dl_script,
-    ]);
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     dl.creation_flags(CREATE_NO_WINDOW);
 
-    let out = dl.output().map_err(|e| e.to_string())?;
-    if !out.status.success() || !String::from_utf8_lossy(&out.stdout).contains("DOWNLOADED") {
+    let mut child = dl.spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let reader = BufReader::new(stdout);
+    let mut downloaded = false;
+    for line in reader.lines().map_while(Result::ok) {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("PCT:") {
+            if let Ok(pct) = rest.parse::<u8>() {
+                on_progress(pct.min(100));
+            }
+        } else if l == "DOWNLOADED" {
+            downloaded = true;
+            on_progress(100);
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() || !downloaded {
         return Err("download failed".into());
     }
 
@@ -130,7 +182,7 @@ for ($i = 0; $i -lt 60; $i++) {{
 }}
 Start-Sleep -Milliseconds 250
 Move-Item -LiteralPath '{staging_str}' -Destination '{exe_str}' -Force
-Start-Process -FilePath '{exe_str}'
+Start-Process -FilePath '{exe_str}' -ArgumentList '--updated'
 "#
     );
 
