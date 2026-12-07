@@ -5,9 +5,9 @@ use std::sync::Arc;
 use rune::color::hex;
 use rune::tok::motion;
 use rune::{
-    AppHandle, ClipboardContent, Color, Cursor, Cx, El, Icon, Path, PointerPress, PopupItem,
-    PopupMenu, ScrollSpec, Shadow, Shape, SurfaceFit, TextStyle, Tx, canvas, col, el, icon, row,
-    text, text_input,
+    AppHandle, ClipboardContent, Color, Curve, Cursor, Cx, Easing, El, Icon, Path, PointerPress,
+    PopupItem, PopupMenu, ScrollSpec, Shadow, Shape, Spring, SurfaceFit, SystemMaterial, TextStyle,
+    Transition, Tx, canvas, col, el, icon, oklcha, row, text, text_input,
 };
 
 use crate::icons;
@@ -28,14 +28,19 @@ const RING_GAP_RAD: f32 = 0.065; // ~3.7 deg pure spacing gap, zero borders
 
 #[derive(Clone, Copy)]
 struct Palette {
-    surface: Color,
-    plate: Color,
+    glass_top: Color,
+    glass_bottom: Color,
+    specular: Color,
+    plate_top: Color,
+    plate_bottom: Color,
     plate_2: Color,
     hover: Color,
     accent: Color,
+    accent_hi: Color,
     accent_soft: Color,
     sector: Color,
     sector_hover: Color,
+    sector_rim: Color,
     core: Color,
     text: Color,
     text_2: Color,
@@ -50,45 +55,71 @@ fn c(code: &str) -> Color {
     hex(code).unwrap_or(Color::BLACK)
 }
 
+fn press_in() -> Curve {
+    Curve::tween(0.08, Easing::EASE_OUT)
+}
+
+fn press_out() -> Curve {
+    Curve::tween(0.14, Easing::EASE_OUT)
+}
+
+fn slot_swap_transition() -> Transition {
+    Transition::opacity()
+        .combined(Transition::scale(0.96))
+        .combined(Transition::blur(3.0))
+}
+
 impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                surface: c("#16171b").alpha(0.92),
-                plate: c("#202228").alpha(0.90),
-                plate_2: c("#1b1d22").alpha(0.86),
-                hover: Color::WHITE.alpha(0.065),
-                accent: c("#2f81f7"),
-                accent_soft: c("#2f81f7").alpha(0.18),
-                sector: c("#1c1e24").alpha(0.90),
-                sector_hover: c("#272a33").alpha(0.95),
-                core: c("#111216").alpha(0.72),
-                text: c("#eceef2"),
-                text_2: c("#818592"),
-                icon: c("#777c8a"),
-                icon_on: c("#f2f4f8"),
+                // Liquid Glass Dark: luminous deep slate glass + subtle specular highlight
+                glass_top: oklcha(0.24, 0.022, 255.0, 0.72),
+                glass_bottom: oklcha(0.15, 0.018, 255.0, 0.80),
+                specular: Color::WHITE.alpha(0.24),
+                plate_top: Color::WHITE.alpha(0.10),
+                plate_bottom: Color::WHITE.alpha(0.055),
+                plate_2: Color::WHITE.alpha(0.045),
+                hover: Color::WHITE.alpha(0.12),
+                accent: oklcha(0.62, 0.21, 255.0, 0.96),
+                accent_hi: oklcha(0.72, 0.19, 250.0, 0.98),
+                accent_soft: oklcha(0.62, 0.21, 255.0, 0.22),
+                sector: oklcha(0.23, 0.024, 255.0, 0.76),
+                sector_hover: oklcha(0.32, 0.032, 255.0, 0.84),
+                sector_rim: Color::WHITE.alpha(0.16),
+                core: oklcha(0.14, 0.016, 255.0, 0.62),
+                text: oklcha(0.96, 0.008, 255.0, 0.95),
+                text_2: oklcha(0.72, 0.016, 255.0, 0.82),
+                icon: oklcha(0.74, 0.016, 255.0, 0.80),
+                icon_on: oklcha(0.98, 0.006, 255.0, 0.96),
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: Color::BLACK.alpha(0.56),
-                shadow_contact: Color::BLACK.alpha(0.32),
+                shadow_ambient: Color::BLACK.alpha(0.54),
+                shadow_contact: Color::BLACK.alpha(0.30),
             }
         } else {
             Self {
-                surface: c("#f6f7fb").alpha(0.92),
-                plate: Color::WHITE.alpha(0.92),
-                plate_2: c("#eaedf5").alpha(0.88),
-                hover: Color::BLACK.alpha(0.048),
-                accent: c("#2563eb"),
-                accent_soft: c("#2563eb").alpha(0.14),
-                sector: Color::WHITE.alpha(0.88),
-                sector_hover: c("#eef2ff").alpha(0.96),
-                core: c("#e2e7f2").alpha(0.76),
-                text: c("#151821"),
-                text_2: c("#6e7485"),
-                icon: c("#787f91"),
-                icon_on: c("#151821"),
+                // Liquid Glass Light: clear visionOS / macOS frosted glass
+                glass_top: Color::WHITE.alpha(0.78),
+                glass_bottom: oklcha(0.94, 0.015, 250.0, 0.68),
+                specular: Color::WHITE.alpha(0.78),
+                plate_top: Color::WHITE.alpha(0.76),
+                plate_bottom: Color::WHITE.alpha(0.56),
+                plate_2: Color::WHITE.alpha(0.42),
+                hover: Color::WHITE.alpha(0.86),
+                accent: oklcha(0.56, 0.22, 258.0, 0.95),
+                accent_hi: oklcha(0.66, 0.20, 252.0, 0.98),
+                accent_soft: oklcha(0.56, 0.22, 258.0, 0.16),
+                sector: Color::WHITE.alpha(0.76),
+                sector_hover: Color::WHITE.alpha(0.92),
+                sector_rim: Color::WHITE.alpha(0.58),
+                core: oklcha(0.90, 0.02, 250.0, 0.66),
+                text: oklcha(0.18, 0.02, 255.0, 0.94),
+                text_2: oklcha(0.46, 0.02, 255.0, 0.85),
+                icon: oklcha(0.46, 0.022, 255.0, 0.82),
+                icon_on: oklcha(0.18, 0.02, 255.0, 0.96),
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: c("#1e293b").alpha(0.18),
-                shadow_contact: c("#1e293b").alpha(0.08),
+                shadow_ambient: oklcha(0.24, 0.04, 255.0, 0.20),
+                shadow_contact: oklcha(0.24, 0.04, 255.0, 0.09),
             }
         }
     }
@@ -139,18 +170,41 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
     let step = TAU / SLOT_COUNT as f32;
     let mut shape = Shape::new();
 
-    // Subtle soft glow under the active sector (pure shape, zero stroke)
-    let active_idx = s.active_slot.index();
-    let active_mid = -FRAC_PI_2 + active_idx as f32 * step;
-    let glow_path = sector_path(
+    // Soft ambient shadow silhouette under all 6 glass sectors
+    for slot in Slot::ALL {
+        let mid = slot.center_angle();
+        let a0 = mid - step * 0.5 + RING_GAP_RAD * 0.5;
+        let a1 = mid + step * 0.5 - RING_GAP_RAD * 0.5;
+        let r_out = if s.active_slot == slot {
+            RING_OUTER_ACTIVE
+        } else {
+            RING_OUTER
+        };
+        let shadow_path = sector_path(RING_CENTER, RING_CENTER + 4.5, RING_INNER, r_out, a0, a1);
+        shape = shape.fill_path(&shadow_path, p.shadow_contact.alpha(0.45));
+    }
+
+    // Two-layer liquid blue optical glow behind the active sector
+    let active_mid = -FRAC_PI_2 + s.active_slot.index() as f32 * step;
+    let glow_outer = sector_path(
         RING_CENTER,
         RING_CENTER,
-        RING_INNER - 2.0,
-        RING_OUTER_ACTIVE + 4.0,
-        active_mid - step * 0.5 + RING_GAP_RAD * 0.5,
-        active_mid + step * 0.5 - RING_GAP_RAD * 0.5,
+        RING_INNER - 3.0,
+        RING_OUTER_ACTIVE + 8.0,
+        active_mid - step * 0.5 + RING_GAP_RAD * 0.35,
+        active_mid + step * 0.5 - RING_GAP_RAD * 0.35,
     );
-    shape = shape.fill_path(&glow_path, p.accent.alpha(0.22));
+    let glow_inner = sector_path(
+        RING_CENTER,
+        RING_CENTER,
+        RING_INNER - 1.5,
+        RING_OUTER_ACTIVE + 4.0,
+        active_mid - step * 0.5 + RING_GAP_RAD * 0.45,
+        active_mid + step * 0.5 - RING_GAP_RAD * 0.45,
+    );
+    shape = shape
+        .fill_path(&glow_outer, p.accent.alpha(0.14))
+        .fill_path(&glow_inner, p.accent.alpha(0.24));
 
     for slot in Slot::ALL {
         let mid = slot.center_angle();
@@ -162,7 +216,7 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
         let r_out = if is_active {
             RING_OUTER_ACTIVE
         } else if is_hover {
-            RING_OUTER + 3.0
+            RING_OUTER + 4.0
         } else {
             RING_OUTER
         };
@@ -176,6 +230,24 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
 
         let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
         shape = shape.fill_path(&path, fill);
+
+        // Specular refractive rim sheen along the outer arc (no full border)
+        let rim = sector_path(
+            RING_CENTER,
+            RING_CENTER,
+            r_out - 2.2,
+            r_out,
+            a0 + 0.025,
+            a1 - 0.025,
+        );
+        shape = shape.fill_path(
+            &rim,
+            if is_active {
+                Color::WHITE.alpha(0.32)
+            } else {
+                p.sector_rim
+            },
+        );
     }
 
     shape.view_box(RING_SIZE, RING_SIZE)
@@ -240,6 +312,9 @@ fn radial_ring(s: &State, p: Palette) -> El {
                 .size(22.0, 22.0)
                 .center()
                 .cursor(Cursor::Pointer)
+                .motion(Spring::new(0.75, 0.16))
+                .press_scale(0.88)
+                .press_motion(press_in(), press_out())
                 .on_press_tx(move |s: &mut State, tx| {
                     s.commit_memo_editor();
                     s.active_slot = slot;
@@ -436,6 +511,8 @@ fn icon_btn(
         .hover(p.hover)
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
+        .press_scale(0.90)
+        .press_motion(press_in(), press_out())
         .on_hover_change(move |s: &mut State, inside, _| {
             if inside {
                 s.hover_hint = Some(label);
@@ -455,19 +532,24 @@ fn action_tile(
     p: Palette,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    row()
+    let mut tile = row()
         .key(key)
         .role("button")
         .label(label)
         .grow(1.0)
         .h(46.0)
         .center()
-        .radius(11.0)
+        .radius(12.0)
         .continuous_corners()
-        .fill(if active { p.accent } else { p.plate })
-        .hover(if active { p.accent } else { p.hover })
+        .gradient(
+            if active { p.accent_hi } else { p.plate_top },
+            if active { p.accent } else { p.plate_bottom },
+        )
+        .hover(if active { p.accent_hi } else { p.hover })
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
+        .press_scale(0.94)
+        .press_motion(press_in(), press_out())
         .on_hover_change(move |s: &mut State, inside, _| {
             if inside {
                 s.hover_hint = Some(label);
@@ -476,7 +558,11 @@ fn action_tile(
             }
         })
         .child(icon(ic, 19.0).color(if active { p.icon_accent_fg } else { p.icon_on }))
-        .on_press_tx(on_press)
+        .on_press_tx(on_press);
+    if active {
+        tile = tile.box_shadow(Shadow::core_animation(0.0, 6.0, 16.0, p.accent.alpha(0.36)));
+    }
+    tile
 }
 
 fn empty_icon_well(ic: &'static Icon, p: Palette) -> El {
@@ -547,7 +633,7 @@ fn history_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) ->
                     .center()
                     .radius(9.0)
                     .continuous_corners()
-                    .fill(p.plate)
+                    .gradient(p.plate_top, p.plate_bottom)
                     .child(icon(&icons::IMAGE, 18.0).color(p.icon))
             };
             list = list.child(
@@ -582,12 +668,17 @@ fn history_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) ->
             .px(10.0)
             .gap(10.0)
             .center_y()
-            .radius(9.0)
+            .radius(10.0)
             .continuous_corners()
-            .fill(if copied { p.accent_soft } else { p.plate })
+            .gradient(
+                if copied { p.accent_soft } else { p.plate_top },
+                if copied { p.accent_soft } else { p.plate_bottom },
+            )
             .hover(p.hover)
             .cursor(Cursor::Pointer)
             .motion(motion::SNAPPY)
+            .press_scale(0.97)
+            .press_motion(press_in(), press_out())
             .on_hover_change(|s: &mut State, inside, _| {
                 if inside {
                     s.hover_hint = Some("クリックで貼り付け");
@@ -797,7 +888,7 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
                     .center()
                     .radius(9.0)
                     .continuous_corners()
-                    .fill(p.plate)
+                    .gradient(p.plate_top, p.plate_bottom)
                     .child(icon(&icons::IMAGE, 18.0).color(p.icon))
             };
             list = list.child(
@@ -857,11 +948,13 @@ fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .padding(12.0)
-            .radius(11.0)
+            .radius(12.0)
             .continuous_corners()
-            .fill(p.plate)
+            .gradient(p.plate_top, p.plate_bottom)
             .hover(p.hover)
             .cursor(Cursor::Pointer)
+            .press_scale(0.98)
+            .press_motion(press_in(), press_out())
             .scroll(ScrollSpec::default())
             .on_hover_change(|s: &mut State, inside, _| {
                 if inside {
@@ -958,9 +1051,9 @@ fn memo_body(s: &State, p: Palette) -> El {
         .grow(1.0)
         .min_h(0.0)
         .padding(11.0)
-        .radius(11.0)
+        .radius(12.0)
         .continuous_corners()
-        .fill(p.plate)
+        .gradient(p.plate_top, p.plate_bottom)
         .child(
             text_input(&s.memo_edit, TextStyle::new(12.5, 450.0))
                 .key("memo-input")
@@ -1025,10 +1118,12 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
                         .center()
                         .radius(12.0)
                         .continuous_corners()
-                        .fill(p.plate)
+                        .gradient(p.plate_top, p.plate_bottom)
                         .hover(p.hover)
                         .cursor(Cursor::Pointer)
                         .motion(motion::SNAPPY)
+                        .press_scale(0.93)
+                        .press_motion(press_in(), press_out())
                         .on_hover_change(|s: &mut State, inside, _| {
                             if inside {
                                 s.hover_hint = Some("色を貼り付け");
@@ -1273,21 +1368,45 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
         }
     };
 
-    col()
-        .key("satellite-panel")
+    let body_stage = el()
+        .key(format!("slot-stage-{}", s.active_slot.index()))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .transition(slot_swap_transition())
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .child(body);
+
+    let specular_top = el()
+        .pin(Some(0.0), Some(18.0), None, Some(18.0))
+        .h(1.5)
+        .radius(1.0)
+        .fill(p.specular);
+
+    el().key("satellite-panel")
         .w(272.0)
         .h(284.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(18.0)
+        .radius(20.0)
         .continuous_corners()
-        .clip_rounded(18.0)
-        .fill(p.surface)
+        .clip_rounded(20.0)
+        .system_material(SystemMaterial::Glass)
+        .gradient(p.glass_top, p.glass_bottom)
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
-        .box_shadow(Shadow::core_animation(0.0, 16.0, 36.0, p.shadow_ambient))
-        .child(header)
-        .children(update_banner(s, p))
-        .child(body)
+        .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient))
+        .child(specular_top)
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .padding(14.0)
+                .gap(10.0)
+                .child(header)
+                .children(update_banner(s, p))
+                .child(body_stage),
+        )
 }
 
 pub fn view_with_handle(

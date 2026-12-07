@@ -1,12 +1,12 @@
 [package]
 name = "halo"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "A silent, textless, GPU-rendered radial utility ring built with Rune."
 license = "MIT"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "a691157d73b52354b6d4e7e8c9fb604dd6a4f895" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a691157d73b52354b6d4e7e8c9fb604dd6a4f895", features = ["windows-system-material"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
