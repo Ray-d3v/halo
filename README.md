@@ -1,4 +1,8 @@
-# Halo
+<p align="center">
+  <img src="assets/icon.png" alt="Halo Icon" width="96" />
+</p>
+
+<h1 align="center">Halo</h1>
 
 A silent, textless, borderless GPU-rendered radial utility ring built in pure Rust with [Rune](https://github.com/anomalyco/rune).
 

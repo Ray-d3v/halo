@@ -205,7 +205,6 @@ Write-Output ("#{0:X2}{1:X2}{2:X2}" -f $c.R, $c.G, $c.B)
 /// Also repositions the Halo window so the radial ring center appears right under the cursor.
 pub struct MouseWatcher {
     child: Option<Child>,
-    enabled: Arc<AtomicBool>,
 }
 
 impl MouseWatcher {
@@ -320,14 +319,7 @@ while ($true) {
             }
         });
 
-        Some(Self {
-            child: Some(child),
-            enabled,
-        })
-    }
-
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
+        Some(Self { child: Some(child) })
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "halo"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A silent, textless, GPU-rendered radial utility ring built with Rune."
 license = "MIT"
@@ -9,6 +9,9 @@ license = "MIT"
 rune = { git = "https://github.com/anomalyco/rune", rev = "a691157d73b52354b6d4e7e8c9fb604dd6a4f895" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "a691157d73b52354b6d4e7e8c9fb604dd6a4f895" }

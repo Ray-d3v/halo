@@ -91,22 +91,42 @@ fn spawn_update_check(handle: AppHandle<State>, delay_secs: u64, auto_apply: boo
     });
 }
 
-/// Minimal 44x44 hollow ring glyph for the system tray.
+/// 44x44 6-sector radial ring glyph with vibrant blue top sector for the system tray.
 fn tray_icon() -> TrayIcon {
     const SIZE: u32 = 44;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     let center = (SIZE as f32) * 0.5;
+    let step = std::f32::consts::TAU / 6.0;
+    let half_gap = 0.11_f32;
     for y in 0..SIZE {
         for x in 0..SIZE {
             let dx = x as f32 + 0.5 - center;
             let dy = y as f32 + 0.5 - center;
             let r = dx.hypot(dy);
-            let alpha = if (10.5..=17.5).contains(&r) { 238u8 } else { 0u8 };
             let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx..idx + 4].copy_from_slice(&[238, 240, 246, alpha]);
+
+            if r <= 3.2 {
+                pixels[idx..idx + 4].copy_from_slice(&[96, 165, 250, 245]);
+                continue;
+            }
+            let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2 + step * 0.5;
+            while angle < 0.0 {
+                angle += std::f32::consts::TAU;
+            }
+            let sector = ((angle / step).floor() as usize) % 6;
+            let local = angle - (sector as f32) * step;
+            let in_sector = local > half_gap && local < (step - half_gap);
+            let outer = if sector == 0 { 19.5 } else { 17.8 };
+            if in_sector && (9.2..=outer).contains(&r) {
+                if sector == 0 {
+                    pixels[idx..idx + 4].copy_from_slice(&[59, 130, 246, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[236, 240, 248, 228]);
+                }
+            }
         }
     }
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+    TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
 fn tray_menu() -> Vec<TrayItem> {
