@@ -1,5 +1,8 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -190,5 +193,149 @@ Write-Output ("#{0:X2}{1:X2}{2:X2}" -f $c.R, $c.G, $c.B)
         Some(hex)
     } else {
         None
+    }
+}
+
+
+/// Lightweight background mouse trigger watcher (no global OS hook, zero input lag).
+/// Triggers on:
+/// - Middle button (wheel click) held >= 220ms
+/// - Side button (XButton1 / XButton2) held >= 220ms
+/// - Right button held + Left click (rocker gesture)
+/// Also repositions the Halo window so the radial ring center appears right under the cursor.
+pub struct MouseWatcher {
+    child: Option<Child>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl MouseWatcher {
+    pub fn start(
+        enabled: Arc<AtomicBool>,
+        on_trigger: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class HaloMouse {
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    public static void MoveToCursor(int cx, int cy, int waLeft, int waTop, int waRight, int waBottom) {
+        IntPtr h = FindWindow(null, "Halo");
+        if (h == IntPtr.Zero) return;
+        RECT r;
+        if (!GetWindowRect(h, out r)) return;
+        int w = r.Right - r.Left;
+        int hh = r.Bottom - r.Top;
+        if (w <= 0 || hh <= 0) return;
+        int ringOffX = (int)(w * 0.753);
+        int ringOffY = hh / 2;
+        int x = cx - ringOffX;
+        int y = cy - ringOffY;
+        if (x < waLeft) x = waLeft;
+        if (y < waTop) y = waTop;
+        if (x + w > waRight) x = waRight - w;
+        if (y + hh > waBottom) y = waBottom - hh;
+        SetWindowPos(h, new IntPtr(-1), x, y, 0, 0, 0x0001 | 0x0010);
+    }
+}
+"@
+
+$holdTicks = 0
+$latched = $false
+$rockerLatched = $false
+while ($true) {
+    $m = [HaloMouse]::IsDown(0x04)
+    $x1 = [HaloMouse]::IsDown(0x05)
+    $x2 = [HaloMouse]::IsDown(0x06)
+    $l = [HaloMouse]::IsDown(0x01)
+    $r = [HaloMouse]::IsDown(0x02)
+
+    $fired = $false
+    if ($m -or $x1 -or $x2) {
+        if (-not $latched) {
+            $holdTicks++
+            if ($holdTicks -ge 8) {
+                $latched = $true
+                $fired = $true
+            }
+        }
+    } else {
+        $holdTicks = 0
+        $latched = $false
+    }
+
+    if ($r -and $l) {
+        if (-not $rockerLatched) {
+            $rockerLatched = $true
+            $fired = $true
+        }
+    } else {
+        $rockerLatched = $false
+    }
+
+    if ($fired) {
+        $pos = [System.Windows.Forms.Cursor]::Position
+        $wa = [System.Windows.Forms.Screen]::FromPoint($pos).WorkingArea
+        [HaloMouse]::MoveToCursor($pos.X, $pos.Y, $wa.Left, $wa.Top, $wa.Right, $wa.Bottom)
+        [Console]::Out.WriteLine("TOGGLE")
+        [Console]::Out.Flush()
+    }
+    Start-Sleep -Milliseconds 28
+}
+"#;
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        let enabled_reader = enabled.clone();
+
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim() == "TOGGLE" && enabled_reader.load(Ordering::Relaxed) {
+                    on_trigger();
+                }
+            }
+        });
+
+        Some(Self {
+            child: Some(child),
+            enabled,
+        })
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+}
+
+impl Drop for MouseWatcher {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

@@ -15,6 +15,7 @@ use crate::model::{
     ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, apply_transform, hit_test_ring,
 };
 use crate::storage;
+use crate::updater;
 use crate::win_ops;
 
 pub const RING_SIZE: f32 = 248.0;
@@ -344,6 +345,21 @@ fn spawn_eyedropper(handle: AppHandle<State>) {
                 s.add_color(hex_col.clone());
                 tx.copy_rich(ClipboardContent::new(hex_col));
             });
+        }
+    });
+}
+
+pub fn spawn_apply_update(handle: AppHandle<State>, download_url: String) {
+    handle.update(|s, _| s.updating = true);
+    std::thread::spawn(move || {
+        match updater::download_and_spawn_swap(&download_url) {
+            Ok(()) => {
+                handle.update(|s, _| s.commit_memo_editor());
+                handle.quit();
+            }
+            Err(_) => {
+                handle.update(|s, _| s.updating = false);
+            }
         }
     });
 }
@@ -944,7 +960,65 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
 }
 
 fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
-    // Minimal icon-only top bar: active slot glyph + subtle drag space + theme & hide icons
+    let mut right_actions = row().gap(4.0).center_y();
+    if let (Some(rel), Some(h_upd)) = (s.available_update.clone(), handle.clone()) {
+        let url = rel.download_url.clone();
+        let mut upd_btn = row()
+            .key("btn-update")
+            .role("button")
+            .label("Install update")
+            .size(26.0, 26.0)
+            .center()
+            .radius(7.0)
+            .continuous_corners()
+            .fill(if s.updating { p.accent } else { p.accent_soft })
+            .hover(p.accent.alpha(0.28))
+            .cursor(Cursor::Pointer)
+            .motion(motion::SNAPPY)
+            .child(icon(&icons::UPDATE, 13.0).color(if s.updating {
+                p.icon_accent_fg
+            } else {
+                p.accent
+            }))
+            .on_press(move |s: &mut State| {
+                if !s.updating {
+                    spawn_apply_update((*h_upd).clone(), url.clone());
+                }
+            });
+        if !s.updating {
+            upd_btn = upd_btn.child(
+                el().absolute(19.0, 4.0)
+                    .size(4.5, 4.5)
+                    .radius(2.25)
+                    .fill(p.accent),
+            );
+        }
+        right_actions = right_actions.child(upd_btn);
+    }
+    right_actions = right_actions
+        .child(icon_btn(
+            "btn-theme",
+            &icons::THEME,
+            13.0,
+            "Switch theme",
+            p.icon,
+            p,
+            |s, _| s.cycle_theme(),
+        ))
+        .child(icon_btn(
+            "btn-hide",
+            &icons::CLOSE,
+            13.0,
+            "Hide",
+            p.icon,
+            p,
+            |s, tx| {
+                s.commit_memo_editor();
+                tx.close_window();
+            },
+        ));
+
+    // Minimal icon-only top bar: active slot glyph + subtle drag space + actions
     let header = row()
         .w_full()
         .center_y()
@@ -958,32 +1032,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
                 .child(icon(slot_icon(s.active_slot), 14.0).color(p.accent)),
         )
         .child(el().grow(1.0).h(26.0).window_drag())
-        .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(icon_btn(
-                    "btn-theme",
-                    &icons::THEME,
-                    13.0,
-                    "Switch theme",
-                    p.icon,
-                    p,
-                    |s, _| s.cycle_theme(),
-                ))
-                .child(icon_btn(
-                    "btn-hide",
-                    &icons::CLOSE,
-                    13.0,
-                    "Hide",
-                    p.icon,
-                    p,
-                    |s, tx| {
-                        s.commit_memo_editor();
-                        tx.close_window();
-                    },
-                )),
-        );
+        .child(right_actions);
 
     let body = match s.active_slot {
         Slot::History => history_body(s, p),

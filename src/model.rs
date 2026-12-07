@@ -5,6 +5,7 @@ use rune::{Image, ImageCache, TextEdit, Waker};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{self, PersistedData};
+use crate::updater::ReleaseInfo;
 
 pub const SLOT_COUNT: usize = 6;
 
@@ -221,6 +222,8 @@ pub struct State {
     pub pinned_window: bool,
     pub copied_id: Option<u64>,
     pub last_transform: Option<TransformOp>,
+    pub available_update: Option<ReleaseInfo>,
+    pub updating: bool,
     pub persist: bool,
     image_cache: Option<ImageCache>,
     next_id: u64,
@@ -248,6 +251,8 @@ impl State {
             pinned_window: false,
             copied_id: None,
             last_transform: None,
+            available_update: None,
+            updating: false,
             persist: false,
             image_cache: None,
             next_id: 2,

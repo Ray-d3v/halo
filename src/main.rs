@@ -5,8 +5,10 @@ mod icons;
 mod model;
 mod storage;
 mod ui;
+mod updater;
 mod win_ops;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{
@@ -72,6 +74,23 @@ fn toggle_window(handle: &AppHandle<State>) {
     }
 }
 
+fn spawn_update_check(handle: AppHandle<State>, delay_secs: u64, auto_apply: bool) {
+    std::thread::spawn(move || {
+        if delay_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        }
+        if let Some(rel) = updater::check_latest_release() {
+            let url = rel.download_url.clone();
+            handle.update(move |s, _| {
+                s.available_update = Some(rel);
+            });
+            if auto_apply {
+                ui::spawn_apply_update(handle, url);
+            }
+        }
+    });
+}
+
 /// Minimal 44x44 hollow ring glyph for the system tray.
 fn tray_icon() -> TrayIcon {
     const SIZE: u32 = 44;
@@ -92,8 +111,11 @@ fn tray_icon() -> TrayIcon {
 
 fn tray_menu() -> Vec<TrayItem> {
     vec![
-        TrayItem::action("toggle", "Show / Hide (Alt+Shift+H)"),
+        TrayItem::action("toggle", "Show / Hide (Middle Hold / Alt+Shift+H)"),
+        TrayItem::action("mouse", "Toggle Mouse Trigger"),
         TrayItem::action("theme", "Switch Theme"),
+        TrayItem::Separator,
+        TrayItem::action("update", format!("Check for Updates (v{})", updater::CURRENT_VERSION)),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
     ]
@@ -178,19 +200,37 @@ fn main() {
             "Show or hide Halo",
             move |_, _| toggle_window(&handle_for_shortcut),
         );
+
+        // Background GitHub Releases update check 3s after launch
+        spawn_update_check(app.handle(), 3, false);
     }
+
+    // Mouse-only summon watcher (middle/side hold >= 220ms or right+left rocker)
+    let mouse_enabled = Arc::new(AtomicBool::new(true));
+    let _mouse_watcher = if !headless {
+        let h_mouse = app.handle();
+        win_ops::MouseWatcher::start(mouse_enabled.clone(), move || toggle_window(&h_mouse))
+    } else {
+        None
+    };
 
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     if !headless {
         let tray_handle = app.handle();
+        let mouse_flag = mouse_enabled.clone();
         let spec = TraySpec::new("dev.rayd3v.halo", "Halo", tray_icon())
-            .tooltip("Halo (Alt+Shift+H)")
+            .tooltip("Halo (Middle Hold / Alt+Shift+H)")
             .menu(tray_menu());
         if let Ok(tray) = Tray::new(spec, move |event| match event {
             TrayEvent::Activate { .. } => toggle_window(&tray_handle),
             TrayEvent::Menu(id) => match id.as_str() {
                 "toggle" => toggle_window(&tray_handle),
+                "mouse" => {
+                    let prev = mouse_flag.load(Ordering::Relaxed);
+                    mouse_flag.store(!prev, Ordering::Relaxed);
+                }
                 "theme" => tray_handle.update(|s, _| s.cycle_theme()),
+                "update" => spawn_update_check(tray_handle.clone(), 0, true),
                 "quit" => {
                     tray_handle.update(|s, _| s.commit_memo_editor());
                     tray_handle.quit();
@@ -204,6 +244,7 @@ fn main() {
     }
 
     app.run();
+    drop(_mouse_watcher);
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
@@ -243,6 +284,15 @@ mod tests {
             apply_transform("x\ny\nx\nz\ny", TransformOp::DedupLines),
             "x\ny\nz"
         );
+    }
+
+    #[test]
+    fn semver_update_comparison_handles_v_prefix() {
+        assert!(updater::is_newer("0.1.0", "v0.2.0"));
+        assert!(updater::is_newer("0.2.0", "v0.2.1"));
+        assert!(updater::is_newer("0.9.9", "v1.0.0"));
+        assert!(!updater::is_newer("0.2.0", "v0.2.0"));
+        assert!(!updater::is_newer("0.2.0", "v0.1.9"));
     }
 
     #[test]

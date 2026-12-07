@@ -141,3 +141,9 @@ pub static THEME: Icon = Icon {
     view: 24.0,
     body: r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15V4.5Z" fill="currentColor"/>"#,
 };
+
+pub static UPDATE: Icon = Icon {
+    name: "update",
+    view: 24.0,
+    body: r#"<path d="M12 4.5v10.5m0 0-4-4m4 4 4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

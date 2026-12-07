@@ -27,10 +27,14 @@ Download **`halo-portable-win64.exe`** from [Releases](https://github.com/Ray-d3
 5. **Memo** — Multi-page scratchpad with dot pager, instant copy, and auto-save.
 6. **Pin & Tools** — Toggle previous window Always-on-Top and cursor eyedropper color palette.
 
-## Shortcuts
+## Summon & Controls
+
+- **Mouse-only summon (at cursor)** — Hold **Middle Click** (wheel) or **Side Button** (`XButton1`/`XButton2`) for ~0.22s, or **Right + Left Click** together. The radial ring centers directly under your cursor (auto-clamped inside screen edges).
+- **Auto-Update (GitHub Releases)** — Checks `Ray-d3v/halo` releases automatically on launch. When an update is available, a minimal download icon appears in the top bar (or trigger **Check for Updates** from the system tray) to download, replace, and relaunch automatically.
 
 | Shortcut | Action |
 | --- | --- |
+| **Middle / Side Hold (0.22s)** or **Right+Left** | Summon / hide ring at cursor |
 | `Alt+Shift+H` | Global show / hide |
 | `Tab` | Cycle radial slot |
 | `Ctrl+T` | Cycle theme (System / Dark / Light) |
