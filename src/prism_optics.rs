@@ -250,16 +250,17 @@ fn sector_luts() -> &'static [Vec<LutTap>; SLOT_COUNT] {
     })
 }
 
-/// Fast O(1)-per-pixel separable box blur (2 passes = smooth Gaussian-like frosted glass).
+/// Fast O(1)-per-pixel separable box blur (3 passes = smooth true Gaussian frosted glass).
 pub fn fast_frosted_backdrop(bg: &[u8]) -> Vec<u8> {
     if bg.len() < WIN_W * WIN_H * 4 {
         return bg.to_vec();
     }
     let mut a = bg.to_vec();
     let mut b = vec![0u8; WIN_W * WIN_H * 4];
-    box_blur_pass(&a, &mut b, 8);
-    box_blur_pass(&b, &mut a, 8);
-    a
+    box_blur_pass(&a, &mut b, 11);
+    box_blur_pass(&b, &mut a, 11);
+    box_blur_pass(&a, &mut b, 11);
+    b
 }
 
 fn box_blur_pass(src: &[u8], dst: &mut [u8], r: usize) {
@@ -328,13 +329,18 @@ fn box_blur_pass(src: &[u8], dst: &mut [u8], r: usize) {
     }
 }
 
-fn apply_lut(
+/// Applies vibrant frosted glass (no muddy gray veil):
+/// - Outer bevel stays razor-sharp refracted + RGB-dispersed glass (`blur_mix == 0`)
+/// - Interior transitions smoothly into 3-pass Gaussian frost with Apple-style vibrancy saturation
+///   boost (`sat_boost`) + pure luminance shaping (`luma_mul` / `luma_lift`) for crisp UI contrast.
+fn apply_lut_vibrant(
     lut: &[LutTap],
     out_len: usize,
     bg: &[u8],
     bg_blur: &[u8],
-    veil_rgb: [f32; 3],
-    veil_a: f32,
+    sat_boost: f32,
+    luma_mul: f32,
+    luma_lift: f32,
 ) -> Vec<u8> {
     let mut out = vec![0u8; out_len];
     if bg.len() < WIN_W * WIN_H * 4 || bg_blur.len() < WIN_W * WIN_H * 4 {
@@ -347,7 +353,7 @@ fn apply_lut(
         let b_s = bg[tap.b_src as usize + 2] as f32;
 
         let bm = tap.blur_mix;
-        let (r, g, b) = if bm > 0.001 {
+        let (mut r, mut g, mut b) = if bm > 0.001 {
             let inv = 1.0 - bm;
             (
                 r_s * inv + bg_blur[tap.r_src as usize] as f32 * bm,
@@ -358,44 +364,60 @@ fn apply_lut(
             (r_s, g_s, b_s)
         };
 
+        // Vibrancy saturation boost (prevents frosted glass from ever turning muddy gray)
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let sat = 1.0 + (sat_boost - 1.0) * tap.veil_scale;
+        r = luma + (r - luma) * sat;
+        g = luma + (g - luma) * sat;
+        b = luma + (b - luma) * sat;
+
+        // Pure luminance shaping on interior only (outer prism bevel stays 100% untouched crystal)
+        let vs = tap.veil_scale;
+        let lm = 1.0 + (luma_mul - 1.0) * vs;
+        let ll = luma_lift * vs;
+
         let s_mul = 1.0 - tap.shade;
         let hi = 255.0 * tap.shine;
-        let va = veil_a * tap.veil_scale;
-        let inv_v = 1.0 - va;
 
         let idx = tap.dst as usize;
-        out[idx] = ((r * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[0] * va)
-            .clamp(0.0, 255.0) as u8;
-        out[idx + 1] = ((g * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[1] * va)
-            .clamp(0.0, 255.0) as u8;
-        out[idx + 2] = ((b * s_mul + hi).clamp(0.0, 255.0) * inv_v + veil_rgb[2] * va)
-            .clamp(0.0, 255.0) as u8;
+        out[idx] = ((r * lm + ll) * s_mul + hi).clamp(0.0, 255.0) as u8;
+        out[idx + 1] = ((g * lm + ll) * s_mul + hi).clamp(0.0, 255.0) as u8;
+        out[idx + 2] = ((b * lm + ll) * s_mul + hi).clamp(0.0, 255.0) as u8;
         out[idx + 3] = tap.alpha;
     }
     out
 }
 
-/// Renders the satellite panel (272x284) in <0.5ms: crystal prismatic bevel + clean readable frost.
+/// Renders the satellite panel (272x284) in <0.5ms: crystal prismatic bevel + vibrant frosted interior (zero gray mud).
 pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
-    let (veil_rgb, veil_a) = if dark {
-        ([18.0_f32, 22.0, 32.0], 0.56_f32)
+    if dark {
+        // Rich dark vibrancy: keeps wallpaper colors vivid while compressing brightness for crisp white text
+        apply_lut_vibrant(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, 1.28, 0.44, 6.0)
     } else {
-        ([252.0_f32, 253.0, 255.0], 0.54_f32)
-    };
-    apply_lut(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, veil_rgb, veil_a)
+        // Airy luminous frost: lifts brightness gently toward pure white with zero dull gray cast
+        apply_lut_vibrant(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, 1.20, 0.72, 68.0)
+    }
 }
 
 /// Renders each of the 6 rounded radial sectors into its own `128x128` glass tile in ~0.25ms total
 /// so every sector can magnetically lean & bounce independently on GPU springs.
 pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], dark: bool) -> [Vec<u8>; SLOT_COUNT] {
-    let (veil_rgb, veil_a) = if dark {
-        ([18.0_f32, 24.0, 38.0], 0.34_f32)
-    } else {
-        ([252.0_f32, 254.0, 255.0], 0.32_f32)
-    };
     let luts = sector_luts();
+    let (sat, luma_mul, luma_lift) = if dark {
+        (1.32, 0.56, 8.0)
+    } else {
+        (1.24, 0.80, 48.0)
+    };
     std::array::from_fn(|i| {
-        apply_lut(&luts[i], SECTOR_BOX * SECTOR_BOX * 4, bg, bg_blur, veil_rgb, veil_a)
+        apply_lut_vibrant(
+            &luts[i],
+            SECTOR_BOX * SECTOR_BOX * 4,
+            bg,
+            bg_blur,
+            sat,
+            luma_mul,
+            luma_lift,
+        )
     })
 }
 

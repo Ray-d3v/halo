@@ -65,13 +65,27 @@ fn is_headless() -> bool {
     })
 }
 
+fn spawn_ring_cascade(handle: AppHandle<State>) {
+    std::thread::spawn(move || {
+        for step in 1..=(model::SLOT_COUNT as u8) {
+            handle.update(move |s, _| {
+                if s.reveal_step < step {
+                    s.reveal_step = step;
+                }
+            });
+            if step < model::SLOT_COUNT as u8 {
+                std::thread::sleep(std::time::Duration::from_millis(35));
+            }
+        }
+    });
+}
+
 fn toggle_window(handle: &AppHandle<State>) {
     if handle.is_visible() {
         handle.update(|s, _| s.commit_memo_editor());
         handle.hide();
     } else {
-        // Capture full monitor behind Halo before showing so both initial summon and live dragging
-        // refract the real desktop in ~1ms with zero flicker.
+        // Capture monitor behind Halo before showing, then stagger-bloom the 6 rounded pebbles clockwise
         let h_open = handle.clone();
         std::thread::spawn(move || {
             let snap = win_ops::capture_desktop_snapshot();
@@ -79,10 +93,12 @@ fn toggle_window(handle: &AppHandle<State>) {
                 if let Some(mon) = snap {
                     s.set_desktop_snapshot(mon);
                 }
+                s.reveal_step = 0;
                 ui::sync_clipboard_now(tx);
             });
             h_open.open();
             h_open.focus();
+            spawn_ring_cascade(h_open);
         });
     }
 }
@@ -295,12 +311,14 @@ fn main() {
                     if let Some(mon) = snap {
                         s.set_desktop_snapshot(mon);
                     }
+                    s.reveal_step = 0;
                     s.update_notice = UpdateNotice::Updated {
                         version: format!("v{}", updater::CURRENT_VERSION),
                     };
                 });
                 h_done.open();
                 h_done.focus();
+                spawn_ring_cascade(h_done.clone());
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 h_done.update(|s, _| {
                     if matches!(s.update_notice, UpdateNotice::Updated { .. }) {

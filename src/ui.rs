@@ -90,7 +90,7 @@ impl Palette {
                 sector: oklcha(0.21, 0.012, 255.0, 0.84),
                 sector_hover: oklcha(0.29, 0.016, 255.0, 0.88),
                 sector_rim: Color::WHITE.alpha(0.12),
-                core: oklcha(0.15, 0.010, 255.0, 0.78),
+                core: Color::WHITE.alpha(0.12),
                 text: oklcha(0.97, 0.004, 255.0, 0.97),
                 text_2: oklcha(0.76, 0.010, 255.0, 0.88),
                 icon: oklcha(0.80, 0.010, 255.0, 0.88),
@@ -115,7 +115,7 @@ impl Palette {
                 sector: oklcha(0.96, 0.006, 250.0, 0.86),
                 sector_hover: Color::WHITE.alpha(0.95),
                 sector_rim: Color::WHITE.alpha(0.44),
-                core: oklcha(0.92, 0.008, 250.0, 0.82),
+                core: Color::WHITE.alpha(0.54),
                 text: oklcha(0.16, 0.014, 255.0, 0.96),
                 text_2: oklcha(0.42, 0.014, 255.0, 0.90),
                 icon: oklcha(0.38, 0.016, 255.0, 0.88),
@@ -325,9 +325,12 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             }
         });
 
-    // 6 independent rounded glass pebbles with underdamped magnetic jelly spring physics
+    // 6 independent rounded glass pebbles with staggered clockwise reveal & magnetic jelly springs
     for slot in Slot::ALL {
         let idx = slot.index();
+        if idx >= s.reveal_step as usize {
+            continue;
+        }
         let is_active = s.active_slot == slot;
         let is_hover = s.hover_slot == Some(slot);
         let mid = slot.center_angle();
@@ -364,6 +367,15 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             .key(format!("sector-tile-{idx}"))
             .absolute(ox + pop_x + pull_x, oy + pop_y + pull_y)
             .size(box_sz, box_sz)
+            .transition(
+                Transition::opacity()
+                    .combined(Transition::scale(0.68))
+                    .combined(Transition::blur(4.0)),
+            )
+            .transition_motion(
+                Curve::tween(0.24, Easing::EASE_OUT),
+                Curve::tween(0.10, Easing::EASE_OUT),
+            )
             .motion(Spring::new(0.42, 0.34));
 
         if has_backdrop {
