@@ -15,6 +15,7 @@ use crate::model::{
     ClipItem, ClipKind, SLOT_COUNT, Slot, State, TransformOp, UpdateNotice, apply_transform,
     hit_test_ring,
 };
+use crate::prism_shader;
 use crate::storage;
 use crate::updater;
 use crate::win_ops;
@@ -253,7 +254,7 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
     shape.view_box(RING_SIZE, RING_SIZE)
 }
 
-fn radial_ring(s: &State, p: Palette) -> El {
+fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
     let mut ring = el()
         .key("radial-ring")
         .size(RING_SIZE, RING_SIZE)
@@ -261,7 +262,8 @@ fn radial_ring(s: &State, p: Palette) -> El {
         .child(
             canvas(build_ring_shape(s, p))
                 .absolute(0.0, 0.0)
-                .size(RING_SIZE, RING_SIZE),
+                .size(RING_SIZE, RING_SIZE)
+                .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle())),
         )
         .on_pointer_move_local(|s: &mut State, ev, _| {
             let dx = ev.x - RING_CENTER;
@@ -1245,7 +1247,7 @@ fn update_banner(s: &State, p: Palette) -> Option<El> {
     Some(strip)
 }
 
-fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
+fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHandle<State>>>) -> El {
     let mut right_actions = row().gap(4.0).center_y();
     if let (Some(rel), Some(h_upd)) = (s.available_update.clone(), handle.clone()) {
         let url = rel.download_url.clone();
@@ -1394,6 +1396,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
         .clip_rounded(20.0)
         .system_material(SystemMaterial::Glass)
         .gradient(p.glass_top, p.glass_bottom)
+        .shader(prism_shader::panel_shader(dark))
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
         .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient))
         .child(specular_top)
@@ -1425,8 +1428,8 @@ pub fn view_with_handle(
         .padding(20.0)
         .gap(24.0)
         .center()
-        .child(satellite_panel(s, p, handle))
-        .child(radial_ring(s, p))
+        .child(satellite_panel(s, p, dark, handle))
+        .child(radial_ring(s, p, dark))
 }
 
 #[cfg(test)]

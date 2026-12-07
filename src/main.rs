@@ -3,6 +3,7 @@
 
 mod icons;
 mod model;
+mod prism_shader;
 mod storage;
 mod ui;
 mod updater;
