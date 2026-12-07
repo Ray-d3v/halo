@@ -419,10 +419,28 @@ public class HaloMouse {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    public static void FixDpiDriftIfNeeded() {
+        IntPtr h = FindWindow(null, "Halo");
+        if (h == IntPtr.Zero || !IsWindowVisible(h)) return;
+        RECT r;
+        if (!GetWindowRect(h, out r)) return;
+        uint dpi = 96;
+        try { dpi = GetDpiForWindow(h); } catch {}
+        if (dpi < 72 || dpi > 480) dpi = 96;
+        int wantW = (int)Math.Round(584.0 * dpi / 96.0);
+        int wantH = (int)Math.Round(336.0 * dpi / 96.0);
+        int curW = r.Right - r.Left;
+        int curH = r.Bottom - r.Top;
+        if (Math.Abs(curW - wantW) > 4 || Math.Abs(curH - wantH) > 4) {
+            SetWindowPos(h, IntPtr.Zero, 0, 0, wantW, wantH, 0x0002 | 0x0004 | 0x0010);
+        }
+    }
 
     public static bool IsOutsideVisibleHalo(int cx, int cy) {
         IntPtr h = FindWindow(null, "Halo");
@@ -648,7 +666,7 @@ public class HaloBackdrop {
             wx = pos.X - (int)(ww * 0.753);
             wy = pos.Y - wh / 2;
         }
-        var scr = Screen.FromPoint(new Point(wx + ww / 2, wy + wh / 2)).Bounds;
+        var scr = SystemInformation.VirtualScreen;
         int mw = scr.Width;
         int mh = scr.Height;
         int hw = Math.Max(1, mw / 2);

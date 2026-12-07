@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "halo"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "rune",
  "serde",
