@@ -88,10 +88,10 @@ fn panel_lut() -> &'static [LutTap] {
         let hx = PANEL_W as f32 * 0.5;
         let hy = PANEL_H as f32 * 0.5;
         let corner = 20.0_f32;
-        let ior = 1.38_f32;
-        let dispersion = 0.008_f32; // calm satin optical edge (macOS Control Center matte)
-        let bevel = 64.0_f32;
-        let rim = 0.42_f32;
+        let ior = 1.44_f32;
+        let dispersion = 0.022_f32; // crisp prismatic dispersion on crystal bevel rim
+        let bevel = 68.0_f32;
+        let rim = 0.64_f32;
 
         for y in 0..PANEL_H {
             for x in 0..PANEL_W {
@@ -127,9 +127,9 @@ fn panel_lut() -> &'static [LutTap] {
                     * rim
                     * dir_light;
 
-                // Creamy frosted matte interior with a calm optical bevel rim
-                let blur_mix = 0.35 + 0.65 * smoothstep(3.0, 14.0, edge);
-                let veil_scale = 0.58 + 0.42 * smoothstep(3.0, 14.0, edge);
+                // Crystal-clear refractive & dispersive outer bevel; clean frosted interior for UI legibility
+                let blur_mix = smoothstep(5.0, 18.0, edge);
+                let veil_scale = 0.08 + 0.92 * smoothstep(6.0, 20.0, edge);
 
                 taps.push(LutTap {
                     dst: ((y * PANEL_W + x) * 4) as u32,
@@ -153,9 +153,9 @@ fn sector_luts() -> &'static [Vec<LutTap>; SLOT_COUNT] {
         let step = TAU / SLOT_COUNT as f32;
         let half_step = step * 0.5;
         let half_gap = RING_GAP_RAD * 0.5;
-        let mag = 1.28_f32;
-        let dispersion = 0.75_f32;
-        let rim = 0.48_f32;
+        let mag = 1.42_f32;
+        let dispersion = 1.85_f32;
+        let rim = 0.68_f32;
         let cr = SECTOR_CORNER_R;
 
         std::array::from_fn(|s_idx| {
@@ -229,8 +229,8 @@ fn sector_luts() -> &'static [Vec<LutTap>; SLOT_COUNT] {
                         0.0
                     };
 
-                    let blur_mix = 0.42 + 0.50 * smoothstep(4.0, 14.0, edge);
-                    let veil_scale = 0.62 + 0.38 * smoothstep(4.0, 14.0, edge);
+                    let blur_mix = smoothstep(5.0, 16.0, edge) * 0.68;
+                    let veil_scale = 0.10 + 0.90 * smoothstep(5.0, 16.0, edge);
 
                     taps.push(LutTap {
                         dst: ((ly_px * SECTOR_BOX + lx_px) * 4) as u32,
@@ -257,8 +257,8 @@ pub fn fast_frosted_backdrop(bg: &[u8]) -> Vec<u8> {
     }
     let mut a = bg.to_vec();
     let mut b = vec![0u8; WIN_W * WIN_H * 4];
-    box_blur_pass(&a, &mut b, 10);
-    box_blur_pass(&b, &mut a, 10);
+    box_blur_pass(&a, &mut b, 8);
+    box_blur_pass(&b, &mut a, 8);
     a
 }
 
@@ -375,12 +375,12 @@ fn apply_lut(
     out
 }
 
-/// Renders the satellite panel (272x284) in <0.5ms as a calm macOS Control Center satin matte surface.
+/// Renders the satellite panel (272x284) in <0.5ms: crystal prismatic bevel + clean readable frost.
 pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
     let (veil_rgb, veil_a) = if dark {
-        ([22.0_f32, 25.0, 32.0], 0.74_f32)
+        ([18.0_f32, 22.0, 32.0], 0.56_f32)
     } else {
-        ([246.0_f32, 248.0, 252.0], 0.76_f32)
+        ([252.0_f32, 253.0, 255.0], 0.54_f32)
     };
     apply_lut(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, veil_rgb, veil_a)
 }
@@ -389,9 +389,9 @@ pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
 /// so every sector can magnetically lean & bounce independently on GPU springs.
 pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], dark: bool) -> [Vec<u8>; SLOT_COUNT] {
     let (veil_rgb, veil_a) = if dark {
-        ([24.0_f32, 28.0, 36.0], 0.60_f32)
+        ([18.0_f32, 24.0, 38.0], 0.34_f32)
     } else {
-        ([248.0_f32, 250.0, 253.0], 0.64_f32)
+        ([252.0_f32, 254.0, 255.0], 0.32_f32)
     };
     let luts = sector_luts();
     std::array::from_fn(|i| {
