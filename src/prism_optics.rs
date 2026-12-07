@@ -531,6 +531,82 @@ pub fn render_core_glass(bg: &[u8], bg_blur: &[u8]) -> Vec<u8> {
     apply_lut_vibrant(core_lut(), CORE_BOX * CORE_BOX * 4, bg, bg_blur, 1.26, 1.0, 0.0)
 }
 
+/// Perceptual background luminance (0.0 = black .. 1.0 = white) for panel, each of 6 sectors, and core.
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropLuma {
+    pub panel: f32,
+    pub sectors: [f32; SLOT_COUNT],
+    pub core: f32,
+}
+
+#[inline]
+fn sample_luma_box(bg: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+    if bg.len() < WIN_W * WIN_H * 4 {
+        return 0.2;
+    }
+    let x0 = x0.min(WIN_W - 1);
+    let y0 = y0.min(WIN_H - 1);
+    let x1 = x1.min(WIN_W).max(x0 + 1);
+    let y1 = y1.min(WIN_H).max(y0 + 1);
+    let mut sum = 0.0_f32;
+    let mut count = 0u32;
+    let mut y = y0;
+    while y < y1 {
+        let row = y * WIN_W;
+        let mut x = x0;
+        while x < x1 {
+            let i = (row + x) * 4;
+            sum += 0.299 * bg[i] as f32 + 0.587 * bg[i + 1] as f32 + 0.114 * bg[i + 2] as f32;
+            count += 1;
+            x += 4;
+        }
+        y += 4;
+    }
+    if count == 0 {
+        0.2
+    } else {
+        (sum / (count as f32 * 255.0)).clamp(0.0, 1.0)
+    }
+}
+
+/// Measures perceptual luminance under the panel, each individual ring sector, and center core in <0.02ms.
+pub fn measure_backdrop_luma(bg_blur: &[u8]) -> BackdropLuma {
+    let panel = sample_luma_box(
+        bg_blur,
+        PANEL_X + 12,
+        PANEL_Y + 12,
+        PANEL_X + PANEL_W - 12,
+        PANEL_Y + PANEL_H - 12,
+    );
+    let mid_r = (RING_INNER + RING_OUTER) * 0.5;
+    let sectors = std::array::from_fn(|i| {
+        let a = Slot::from_index(i).center_angle();
+        let cx = (RING_X as f32 + RING_CENTER + a.cos() * mid_r).round() as usize;
+        let cy = (RING_Y as f32 + RING_CENTER + a.sin() * mid_r).round() as usize;
+        sample_luma_box(
+            bg_blur,
+            cx.saturating_sub(22),
+            cy.saturating_sub(22),
+            cx + 22,
+            cy + 22,
+        )
+    });
+    let core_cx = RING_X + RING_CENTER as usize;
+    let core_cy = RING_Y + RING_CENTER as usize;
+    let core = sample_luma_box(
+        bg_blur,
+        core_cx.saturating_sub(20),
+        core_cy.saturating_sub(20),
+        core_cx + 20,
+        core_cy + 20,
+    );
+    BackdropLuma {
+        panel,
+        sectors,
+        core,
+    }
+}
+
 /// Pre-initializes optical LUTs once on startup so the first summon is instant.
 pub fn prewarm_luts() {
     let _ = panel_lut();

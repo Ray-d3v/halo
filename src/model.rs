@@ -257,6 +257,12 @@ pub struct State {
     pub panel_lens_px: Pixels,
     pub sector_lens_px: [Pixels; SLOT_COUNT],
     pub core_lens_px: Pixels,
+    pub panel_luma: f32,
+    pub panel_light_bg: bool,
+    pub sector_luma: [f32; SLOT_COUNT],
+    pub sector_light_bg: [bool; SLOT_COUNT],
+    pub core_luma: f32,
+    pub core_light_bg: bool,
     last_lens_dark: Option<bool>,
     image_cache: Option<ImageCache>,
     next_id: u64,
@@ -299,6 +305,12 @@ impl State {
             panel_lens_px: Pixels::new(),
             sector_lens_px: std::array::from_fn(|_| Pixels::new()),
             core_lens_px: Pixels::new(),
+            panel_luma: 0.15,
+            panel_light_bg: false,
+            sector_luma: [0.15; SLOT_COUNT],
+            sector_light_bg: [false; SLOT_COUNT],
+            core_luma: 0.15,
+            core_light_bg: false,
             last_lens_dark: None,
             image_cache: None,
             next_id: 2,
@@ -566,7 +578,19 @@ impl State {
                 rgba.clone(),
             );
         }
-        self.backdrop_blur = Some(prism_optics::fast_frosted_backdrop(&rgba));
+        let blur = prism_optics::fast_frosted_backdrop(&rgba);
+        let luma = prism_optics::measure_backdrop_luma(&blur);
+        let hyst = |prev: bool, v: f32| if prev { v >= 0.44 } else { v > 0.56 };
+        self.panel_luma = luma.panel;
+        self.panel_light_bg = hyst(self.panel_light_bg, luma.panel);
+        for i in 0..SLOT_COUNT {
+            self.sector_luma[i] = luma.sectors[i];
+            self.sector_light_bg[i] = hyst(self.sector_light_bg[i], luma.sectors[i]);
+        }
+        self.core_luma = luma.core;
+        self.core_light_bg = hyst(self.core_light_bg, luma.core);
+
+        self.backdrop_blur = Some(blur);
         self.backdrop_rgba = Some(rgba);
         self.show_demo_backdrop = show_in_bg;
         self.last_lens_dark = None;

@@ -1,6 +1,6 @@
 [package]
 name = "halo"
-version = "0.6.12"
+version = "0.7.0"
 edition = "2024"
 description = "A silent, textless, GPU-rendered radial utility ring built with Rune."
 license = "MIT"

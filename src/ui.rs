@@ -351,17 +351,36 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
 
         let (pull_x, pull_y) = magnetic_pull(scx, scy, s.ring_cursor, 8.5, 320.0);
 
+        let sector_light = if has_backdrop {
+            s.sector_light_bg[idx]
+        } else {
+            !_dark
+        };
         let fg = if is_active {
             p.icon_accent_fg
+        } else if sector_light {
+            if is_hover {
+                oklcha(0.08, 0.014, 255.0, 1.0)
+            } else {
+                oklcha(0.14, 0.014, 255.0, 0.96)
+            }
         } else if is_hover {
-            p.icon_on
+            Color::WHITE
         } else {
-            p.icon
+            Color::WHITE.alpha(0.95)
+        };
+
+        // Subtle soft contrast halo only when a sector straddles a bright/dark seam
+        let on_seam = has_backdrop && !is_active && (0.34..=0.66).contains(&s.sector_luma[idx]);
+        let seam_halo = if sector_light {
+            Color::WHITE.alpha(0.46)
+        } else {
+            Color::BLACK.alpha(0.38)
         };
 
         // Icon centered inside this sector's 128x128 local tile
-        let icon_x = (scx - ox) - 11.0;
-        let icon_y = (scy - oy) - 11.0;
+        let icon_x = (scx - ox) - 15.0;
+        let icon_y = (scy - oy) - 15.0;
 
         let mut tile = el()
             .key(format!("sector-tile-{idx}"))
@@ -399,26 +418,28 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             );
         }
 
-        tile = tile.child(
-            row()
-                .key(format!("slot-{idx}"))
-                .role("button")
-                .label(slot_a11y_label(slot))
-                .absolute(icon_x, icon_y)
-                .size(22.0, 22.0)
-                .center()
-                .cursor(Cursor::Pointer)
-                .press_scale(0.86)
-                .press_motion(press_in(), press_out())
-                .on_press_tx(move |s: &mut State, tx| {
-                    s.commit_memo_editor();
-                    s.active_slot = slot;
-                    if slot == Slot::History {
-                        sync_clipboard_now(tx);
-                    }
-                })
-                .child(icon(slot_icon(slot), 19.0).color(fg)),
-        );
+        let mut icon_slot = row()
+            .key(format!("slot-{idx}"))
+            .role("button")
+            .label(slot_a11y_label(slot))
+            .absolute(icon_x, icon_y)
+            .size(30.0, 30.0)
+            .radius(15.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .press_scale(0.86)
+            .press_motion(press_in(), press_out())
+            .on_press_tx(move |s: &mut State, tx| {
+                s.commit_memo_editor();
+                s.active_slot = slot;
+                if slot == Slot::History {
+                    sync_clipboard_now(tx);
+                }
+            });
+        if on_seam {
+            icon_slot = icon_slot.fill(seam_halo);
+        }
+        tile = tile.child(icon_slot.child(icon(slot_icon(slot), 19.0).color(fg)));
 
         ring = ring.child(tile);
     }
@@ -444,15 +465,20 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
     } else {
         core_el = core_el.fill(p.core);
     }
+    let core_dot = if s.pinned_window {
+        p.accent
+    } else if has_backdrop && s.core_light_bg {
+        oklcha(0.16, 0.014, 255.0, 0.72)
+    } else if has_backdrop {
+        Color::WHITE.alpha(0.80)
+    } else {
+        p.icon.alpha(0.65)
+    };
     ring = ring.child(
         core_el.child(
             el().size(6.0, 6.0)
                 .radius(3.0)
-                .fill(if s.pinned_window {
-                    p.accent
-                } else {
-                    p.icon.alpha(0.65)
-                }),
+                .fill(core_dot),
         ),
     );
 
@@ -475,7 +501,7 @@ fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
     });
     handle.hide();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(140));
+        std::thread::sleep(std::time::Duration::from_millis(45));
         let filename = format!("halo-{}.png", storage::now_unix());
         let out = storage::captures_dir().join(filename);
         let result = if fullscreen {
@@ -1553,8 +1579,24 @@ pub fn view_with_handle(
     cx: &mut Cx<State>,
     handle: Option<Arc<AppHandle<State>>>,
 ) -> El {
-    let dark = s.theme.is_dark(cx.system_dark());
-    let p = Palette::for_theme(dark);
+    let dark = if s.backdrop_rgba.is_some() {
+        !s.panel_light_bg
+    } else {
+        s.theme.is_dark(cx.system_dark())
+    };
+    let mut p = Palette::for_theme(dark);
+    // Boost floating card plate contrast slightly when panel straddles a bright/dark seam
+    if s.backdrop_rgba.is_some() && (0.34..=0.66).contains(&s.panel_luma) {
+        if dark {
+            p.plate_top = Color::BLACK.alpha(0.50);
+            p.plate_bottom = Color::BLACK.alpha(0.42);
+            p.plate_2 = Color::BLACK.alpha(0.36);
+        } else {
+            p.plate_top = Color::WHITE.alpha(0.86);
+            p.plate_bottom = Color::WHITE.alpha(0.78);
+            p.plate_2 = Color::WHITE.alpha(0.70);
+        }
+    }
 
     let foreground = row()
         .w_full()
