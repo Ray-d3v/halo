@@ -325,21 +325,22 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             }
         });
 
-    // 6 independent rounded glass pebbles with staggered clockwise reveal & magnetic jelly springs
+    // 6 independent rounded glass pebbles: always mounted so each pebble physically
+    // springs outward from the center core (-52px -> orbit) with scale + opacity + jelly bounce!
     for slot in Slot::ALL {
         let idx = slot.index();
-        if idx >= s.reveal_step as usize {
-            continue;
-        }
-        let is_active = s.active_slot == slot;
-        let is_hover = s.hover_slot == Some(slot);
+        let revealed = idx < s.reveal_step as usize;
+        let is_active = revealed && s.active_slot == slot;
+        let is_hover = revealed && s.hover_slot == Some(slot);
         let mid = slot.center_angle();
         let (ox, oy) = prism_optics::sector_box_origin(slot);
         let scx = RING_CENTER + mid.cos() * mid_r;
         let scy = RING_CENTER + mid.sin() * mid_r;
 
-        // Active sector gently blooms outward; hovered & nearby sectors lean toward cursor
-        let pop = if is_active {
+        // When unrevealed, tuck inside the center hub (-52px radially); when revealed, bloom smoothly outward!
+        let pop = if !revealed {
+            -52.0
+        } else if is_active {
             6.5
         } else if is_hover {
             2.5
@@ -349,7 +350,11 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
         let pop_x = mid.cos() * pop;
         let pop_y = mid.sin() * pop;
 
-        let (pull_x, pull_y) = magnetic_pull(scx, scy, s.ring_cursor, 8.5, 320.0);
+        let (pull_x, pull_y) = if revealed {
+            magnetic_pull(scx, scy, s.ring_cursor, 8.5, 320.0)
+        } else {
+            (0.0, 0.0)
+        };
 
         let sector_light = if has_backdrop {
             s.sector_light_bg[idx]
@@ -386,16 +391,9 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             .key(format!("sector-tile-{idx}"))
             .absolute(ox + pop_x + pull_x, oy + pop_y + pull_y)
             .size(box_sz, box_sz)
-            .transition(
-                Transition::opacity()
-                    .combined(Transition::scale(0.52))
-                    .combined(Transition::blur(5.0)),
-            )
-            .transition_motion(
-                Curve::tween(0.28, Easing::EASE_OUT),
-                Curve::tween(0.10, Easing::EASE_OUT),
-            )
-            .motion(Spring::new(0.42, 0.34));
+            .opacity(if revealed { 1.0 } else { 0.0 })
+            .scale(if revealed { 1.0 } else { 0.42 })
+            .motion(Spring::new(0.48, 0.34));
 
         if has_backdrop {
             tile = tile.child(

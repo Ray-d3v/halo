@@ -97,7 +97,10 @@ fn refresh_snapshot_while_hidden(handle: AppHandle<State>) {
 
 fn toggle_window(handle: &AppHandle<State>) {
     if handle.is_visible() {
-        handle.update(|s, _| s.commit_memo_editor());
+        handle.update(|s, _| {
+            s.commit_memo_editor();
+            s.reveal_step = 0;
+        });
         handle.hide();
         refresh_snapshot_while_hidden(handle.clone());
     } else {
@@ -390,6 +393,7 @@ fn main() {
                         s.hover_slot = None;
                         s.ring_cursor = None;
                         s.hover_hint = None;
+                        s.reveal_step = 0;
                     });
                     h_mouse.hide();
                     refresh_snapshot_while_hidden(h_mouse.clone());
@@ -410,6 +414,7 @@ fn main() {
                         s.hover_slot = None;
                         s.ring_cursor = None;
                         s.hover_hint = None;
+                        s.reveal_step = 0;
                         s.commit_memo_editor();
                         h_hide.hide();
                         refresh_snapshot_while_hidden(h_hide.clone());
