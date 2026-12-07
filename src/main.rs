@@ -67,6 +67,8 @@ fn is_headless() -> bool {
 
 fn spawn_ring_cascade(handle: AppHandle<State>) {
     std::thread::spawn(move || {
+        // Wait briefly so the window is mapped & visibly shows reveal_step = 0 before cascading
+        std::thread::sleep(std::time::Duration::from_millis(80));
         for step in 1..=(model::SLOT_COUNT as u8) {
             handle.update(move |s, _| {
                 if s.reveal_step < step {
@@ -74,7 +76,7 @@ fn spawn_ring_cascade(handle: AppHandle<State>) {
                 }
             });
             if step < model::SLOT_COUNT as u8 {
-                std::thread::sleep(std::time::Duration::from_millis(35));
+                std::thread::sleep(std::time::Duration::from_millis(60));
             }
         }
     });
@@ -281,11 +283,27 @@ fn main() {
     });
 
     if !headless {
-        // Pre-warm optical LUTs and persistent backdrop worker in the background
-        // so the very first summon is instant (~15ms) with zero UI stutter.
-        std::thread::spawn(|| {
+        // Pre-warm optical LUTs and persistent backdrop worker in the background,
+        // and capture initial desktop snapshot + cascade bloom if launched normally (not --updated).
+        let is_updated_launch = std::env::args().any(|a| a == "--updated");
+        let h_boot = app.handle();
+        std::thread::spawn(move || {
             prism_optics::prewarm_luts();
             win_ops::prewarm_backdrop_capturer();
+            if !is_updated_launch && h_boot.is_visible() {
+                h_boot.hide();
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                let snap = win_ops::capture_desktop_snapshot();
+                h_boot.update(move |s, _| {
+                    if let Some(mon) = snap {
+                        s.set_desktop_snapshot(mon);
+                    }
+                    s.reveal_step = 0;
+                });
+                h_boot.open();
+                h_boot.focus();
+                spawn_ring_cascade(h_boot);
+            }
         });
 
         let handle_for_shortcut = app.handle();

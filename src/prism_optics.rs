@@ -388,35 +388,26 @@ fn apply_lut_vibrant(
     out
 }
 
-/// Renders the satellite panel (272x284) in <0.5ms: crystal prismatic bevel + vibrant frosted interior (zero gray mud).
-pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
-    if dark {
-        // Rich dark vibrancy: keeps wallpaper colors vivid while compressing brightness for crisp white text
-        apply_lut_vibrant(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, 1.28, 0.44, 6.0)
-    } else {
-        // Airy luminous frost: lifts brightness gently toward pure white with zero dull gray cast
-        apply_lut_vibrant(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, 1.20, 0.72, 68.0)
-    }
+/// Renders the satellite panel (272x284) in <0.5ms:
+/// pure true-color 3-pass Gaussian frosted glass interior (ZERO gray tint/veil)
+/// + razor-sharp refracted & RGB-dispersed crystal bevel rim.
+pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], _dark: bool) -> Vec<u8> {
+    apply_lut_vibrant(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, 1.24, 1.0, 0.0)
 }
 
-/// Renders each of the 6 rounded radial sectors into its own `128x128` glass tile in ~0.25ms total
-/// so every sector can magnetically lean & bounce independently on GPU springs.
-pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], dark: bool) -> [Vec<u8>; SLOT_COUNT] {
+/// Renders each of the 6 rounded radial sectors into its own `128x128` glass tile in ~0.25ms total:
+/// pure true-color frosted center + crystal-clear prismatic rim (ZERO gray washout).
+pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], _dark: bool) -> [Vec<u8>; SLOT_COUNT] {
     let luts = sector_luts();
-    let (sat, luma_mul, luma_lift) = if dark {
-        (1.32, 0.56, 8.0)
-    } else {
-        (1.24, 0.80, 48.0)
-    };
     std::array::from_fn(|i| {
         apply_lut_vibrant(
             &luts[i],
             SECTOR_BOX * SECTOR_BOX * 4,
             bg,
             bg_blur,
-            sat,
-            luma_mul,
-            luma_lift,
+            1.28,
+            1.0,
+            0.0,
         )
     })
 }

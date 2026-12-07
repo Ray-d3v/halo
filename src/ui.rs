@@ -76,53 +76,53 @@ impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                // macOS Control Center Matte Dark: calm satin translucency + crisp contrast
-                glass_top: oklcha(0.21, 0.012, 255.0, 0.84),
-                glass_bottom: oklcha(0.16, 0.010, 255.0, 0.88),
-                specular: Color::WHITE.alpha(0.12),
-                plate_top: Color::WHITE.alpha(0.11),
-                plate_bottom: Color::WHITE.alpha(0.075),
-                plate_2: Color::WHITE.alpha(0.06),
-                hover: Color::WHITE.alpha(0.16),
-                accent: oklcha(0.60, 0.18, 255.0, 0.96),
-                accent_hi: oklcha(0.68, 0.16, 252.0, 0.98),
-                accent_soft: oklcha(0.60, 0.18, 255.0, 0.22),
-                sector: oklcha(0.21, 0.012, 255.0, 0.84),
-                sector_hover: oklcha(0.29, 0.016, 255.0, 0.88),
-                sector_rim: Color::WHITE.alpha(0.12),
-                core: Color::WHITE.alpha(0.12),
-                text: oklcha(0.97, 0.004, 255.0, 0.97),
-                text_2: oklcha(0.76, 0.010, 255.0, 0.88),
-                icon: oklcha(0.80, 0.010, 255.0, 0.88),
-                icon_on: oklcha(0.98, 0.004, 255.0, 0.98),
+                // Pure crystal glass dark: zero gray backdrop, crisp high-contrast floating plates
+                glass_top: Color::BLACK.alpha(0.28),
+                glass_bottom: Color::BLACK.alpha(0.36),
+                specular: Color::WHITE.alpha(0.22),
+                plate_top: Color::BLACK.alpha(0.36),
+                plate_bottom: Color::BLACK.alpha(0.28),
+                plate_2: Color::BLACK.alpha(0.24),
+                hover: Color::WHITE.alpha(0.20),
+                accent: oklcha(0.60, 0.20, 255.0, 0.94),
+                accent_hi: oklcha(0.68, 0.18, 252.0, 0.98),
+                accent_soft: oklcha(0.60, 0.20, 255.0, 0.28),
+                sector: Color::BLACK.alpha(0.26),
+                sector_hover: Color::WHITE.alpha(0.22),
+                sector_rim: Color::WHITE.alpha(0.22),
+                core: Color::BLACK.alpha(0.24),
+                text: Color::WHITE.alpha(0.98),
+                text_2: Color::WHITE.alpha(0.82),
+                icon: Color::WHITE.alpha(0.92),
+                icon_on: Color::WHITE,
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: Color::BLACK.alpha(0.48),
-                shadow_contact: Color::BLACK.alpha(0.26),
+                shadow_ambient: Color::BLACK.alpha(0.32),
+                shadow_contact: Color::BLACK.alpha(0.18),
             }
         } else {
             Self {
-                // macOS Control Center Matte Light: creamy satin translucency + crisp ink contrast
-                glass_top: oklcha(0.97, 0.006, 250.0, 0.86),
-                glass_bottom: oklcha(0.93, 0.008, 250.0, 0.88),
-                specular: Color::WHITE.alpha(0.60),
-                plate_top: Color::WHITE.alpha(0.86),
-                plate_bottom: Color::WHITE.alpha(0.76),
-                plate_2: Color::WHITE.alpha(0.64),
-                hover: Color::WHITE.alpha(0.94),
-                accent: oklcha(0.55, 0.19, 258.0, 0.96),
-                accent_hi: oklcha(0.63, 0.17, 254.0, 0.98),
-                accent_soft: oklcha(0.55, 0.19, 258.0, 0.16),
-                sector: oklcha(0.96, 0.006, 250.0, 0.86),
-                sector_hover: Color::WHITE.alpha(0.95),
-                sector_rim: Color::WHITE.alpha(0.44),
-                core: Color::WHITE.alpha(0.54),
-                text: oklcha(0.16, 0.014, 255.0, 0.96),
-                text_2: oklcha(0.42, 0.014, 255.0, 0.90),
-                icon: oklcha(0.38, 0.016, 255.0, 0.88),
-                icon_on: oklcha(0.15, 0.014, 255.0, 0.98),
+                // Pure crystal glass light: zero gray backdrop, crisp airy white floating plates
+                glass_top: Color::WHITE.alpha(0.34),
+                glass_bottom: Color::WHITE.alpha(0.24),
+                specular: Color::WHITE.alpha(0.68),
+                plate_top: Color::WHITE.alpha(0.74),
+                plate_bottom: Color::WHITE.alpha(0.64),
+                plate_2: Color::WHITE.alpha(0.56),
+                hover: Color::WHITE.alpha(0.88),
+                accent: oklcha(0.55, 0.21, 258.0, 0.94),
+                accent_hi: oklcha(0.63, 0.19, 254.0, 0.98),
+                accent_soft: oklcha(0.55, 0.21, 258.0, 0.20),
+                sector: Color::WHITE.alpha(0.32),
+                sector_hover: Color::WHITE.alpha(0.58),
+                sector_rim: Color::WHITE.alpha(0.54),
+                core: Color::WHITE.alpha(0.34),
+                text: oklcha(0.14, 0.014, 255.0, 0.98),
+                text_2: oklcha(0.34, 0.014, 255.0, 0.92),
+                icon: oklcha(0.18, 0.016, 255.0, 0.94),
+                icon_on: oklcha(0.10, 0.014, 255.0, 1.0),
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: oklcha(0.22, 0.025, 255.0, 0.18),
-                shadow_contact: oklcha(0.22, 0.025, 255.0, 0.09),
+                shadow_ambient: oklcha(0.22, 0.025, 255.0, 0.14),
+                shadow_contact: oklcha(0.22, 0.025, 255.0, 0.08),
             }
         }
     }
@@ -369,11 +369,11 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
             .size(box_sz, box_sz)
             .transition(
                 Transition::opacity()
-                    .combined(Transition::scale(0.68))
-                    .combined(Transition::blur(4.0)),
+                    .combined(Transition::scale(0.52))
+                    .combined(Transition::blur(5.0)),
             )
             .transition_motion(
-                Curve::tween(0.24, Easing::EASE_OUT),
+                Curve::tween(0.28, Easing::EASE_OUT),
                 Curve::tween(0.10, Easing::EASE_OUT),
             )
             .motion(Spring::new(0.42, 0.34));
