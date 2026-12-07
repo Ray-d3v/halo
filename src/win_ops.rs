@@ -327,8 +327,8 @@ while ($true) {
                     }
                 }
             } else {
-                # Reveal 1 petal every 3 ticks (~48ms) while holding; once 6/6 blooms, latch open!
-                $wantStep = [Math]::Min(6, [int][Math]::Floor(($holdTicks - 2) / 3) + 1)
+                # Reveal 1 petal every 4 ticks (~65ms) while holding; once 6/6 blooms, latch open!
+                $wantStep = [Math]::Min(6, [int][Math]::Floor(($holdTicks - 2) / 4) + 1)
                 if ($wantStep -gt $chargeStep) {
                     $chargeStep = $wantStep
                     [Console]::Out.WriteLine("CHARGE|" + $chargeStep)

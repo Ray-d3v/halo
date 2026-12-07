@@ -82,10 +82,24 @@ fn spawn_ring_cascade(handle: AppHandle<State>) {
     });
 }
 
+fn refresh_snapshot_while_hidden(handle: AppHandle<State>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if !handle.is_visible() {
+            if let Some(mon) = win_ops::capture_desktop_snapshot() {
+                handle.update(move |s, _| {
+                    s.set_desktop_snapshot(mon);
+                });
+            }
+        }
+    });
+}
+
 fn toggle_window(handle: &AppHandle<State>) {
     if handle.is_visible() {
         handle.update(|s, _| s.commit_memo_editor());
         handle.hide();
+        refresh_snapshot_while_hidden(handle.clone());
     } else {
         // Capture monitor behind Halo before showing, then stagger-bloom the 6 rounded pebbles clockwise
         let h_open = handle.clone();
@@ -354,24 +368,14 @@ fn main() {
         win_ops::MouseWatcher::start(mouse_enabled.clone(), move |sig| match sig {
             win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
             win_ops::MouseSignal::ChargeStart => {
-                // Reset reveal_step synchronously BEFORE async snapshot so ChargeStep(2..=6) can never be overwritten back to 1
-                h_mouse.update(|s, _| s.reveal_step = 0);
-                let h_open = h_mouse.clone();
-                std::thread::spawn(move || {
-                    let snap = win_ops::capture_desktop_snapshot();
-                    h_open.update(move |s, tx| {
-                        if let Some(mon) = snap {
-                            s.set_desktop_snapshot(mon);
-                        }
-                        if s.reveal_step == 0 {
-                            s.reveal_step = 1;
-                        }
-                        ui::sync_clipboard_now(tx);
-                    });
-                    h_open.open();
-                    h_open.focus();
-                    ui::sync_clipboard_image_async(h_open);
+                // Open IMMEDIATELY (0ms wait!) with petal #1 so the user sees 1->2->3->4->5->6 bloom live while holding
+                h_mouse.update(|s, tx| {
+                    s.reveal_step = 1;
+                    ui::sync_clipboard_now(tx);
                 });
+                h_mouse.open();
+                h_mouse.focus();
+                ui::sync_clipboard_image_async(h_mouse.clone());
             }
             win_ops::MouseSignal::ChargeStep(step) => {
                 h_mouse.update(move |s, _| {
@@ -388,6 +392,7 @@ fn main() {
                         s.hover_hint = None;
                     });
                     h_mouse.hide();
+                    refresh_snapshot_while_hidden(h_mouse.clone());
                 }
             }
             win_ops::MouseSignal::Moved { x, y, w, h } => {
@@ -407,6 +412,7 @@ fn main() {
                         s.hover_hint = None;
                         s.commit_memo_editor();
                         h_hide.hide();
+                        refresh_snapshot_while_hidden(h_hide.clone());
                     });
                 }
             }
