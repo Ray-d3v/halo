@@ -57,70 +57,70 @@ fn c(code: &str) -> Color {
 }
 
 fn press_in() -> Curve {
-    Curve::tween(0.08, Easing::EASE_OUT)
+    Curve::tween(0.11, Easing::EASE_OUT)
 }
 
 fn press_out() -> Curve {
-    Curve::tween(0.14, Easing::EASE_OUT)
+    Curve::tween(0.24, Easing::EASE_OUT)
 }
 
 fn slot_swap_transition() -> Transition {
     Transition::opacity()
-        .combined(Transition::scale(0.96))
-        .combined(Transition::blur(3.0))
+        .combined(Transition::scale(0.94))
+        .combined(Transition::blur(6.0))
 }
 
 impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                // Liquid Glass Dark: luminous deep slate glass + subtle specular highlight
-                glass_top: oklcha(0.24, 0.022, 255.0, 0.72),
-                glass_bottom: oklcha(0.15, 0.018, 255.0, 0.80),
-                specular: Color::WHITE.alpha(0.24),
-                plate_top: Color::WHITE.alpha(0.10),
-                plate_bottom: Color::WHITE.alpha(0.055),
-                plate_2: Color::WHITE.alpha(0.045),
-                hover: Color::WHITE.alpha(0.12),
-                accent: oklcha(0.62, 0.21, 255.0, 0.96),
-                accent_hi: oklcha(0.72, 0.19, 250.0, 0.98),
-                accent_soft: oklcha(0.62, 0.21, 255.0, 0.22),
-                sector: oklcha(0.23, 0.024, 255.0, 0.76),
-                sector_hover: oklcha(0.32, 0.032, 255.0, 0.84),
-                sector_rim: Color::WHITE.alpha(0.16),
-                core: oklcha(0.14, 0.016, 255.0, 0.62),
-                text: oklcha(0.96, 0.008, 255.0, 0.95),
-                text_2: oklcha(0.72, 0.016, 255.0, 0.82),
-                icon: oklcha(0.74, 0.016, 255.0, 0.80),
-                icon_on: oklcha(0.98, 0.006, 255.0, 0.96),
+                // macOS Control Center Matte Dark: calm satin translucency + crisp contrast
+                glass_top: oklcha(0.21, 0.012, 255.0, 0.84),
+                glass_bottom: oklcha(0.16, 0.010, 255.0, 0.88),
+                specular: Color::WHITE.alpha(0.12),
+                plate_top: Color::WHITE.alpha(0.11),
+                plate_bottom: Color::WHITE.alpha(0.075),
+                plate_2: Color::WHITE.alpha(0.06),
+                hover: Color::WHITE.alpha(0.16),
+                accent: oklcha(0.60, 0.18, 255.0, 0.96),
+                accent_hi: oklcha(0.68, 0.16, 252.0, 0.98),
+                accent_soft: oklcha(0.60, 0.18, 255.0, 0.22),
+                sector: oklcha(0.21, 0.012, 255.0, 0.84),
+                sector_hover: oklcha(0.29, 0.016, 255.0, 0.88),
+                sector_rim: Color::WHITE.alpha(0.12),
+                core: oklcha(0.15, 0.010, 255.0, 0.78),
+                text: oklcha(0.97, 0.004, 255.0, 0.97),
+                text_2: oklcha(0.76, 0.010, 255.0, 0.88),
+                icon: oklcha(0.80, 0.010, 255.0, 0.88),
+                icon_on: oklcha(0.98, 0.004, 255.0, 0.98),
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: Color::BLACK.alpha(0.54),
-                shadow_contact: Color::BLACK.alpha(0.30),
+                shadow_ambient: Color::BLACK.alpha(0.48),
+                shadow_contact: Color::BLACK.alpha(0.26),
             }
         } else {
             Self {
-                // Liquid Glass Light: clear visionOS / macOS frosted glass
-                glass_top: Color::WHITE.alpha(0.78),
-                glass_bottom: oklcha(0.94, 0.015, 250.0, 0.68),
-                specular: Color::WHITE.alpha(0.78),
-                plate_top: Color::WHITE.alpha(0.76),
-                plate_bottom: Color::WHITE.alpha(0.56),
-                plate_2: Color::WHITE.alpha(0.42),
-                hover: Color::WHITE.alpha(0.86),
-                accent: oklcha(0.56, 0.22, 258.0, 0.95),
-                accent_hi: oklcha(0.66, 0.20, 252.0, 0.98),
-                accent_soft: oklcha(0.56, 0.22, 258.0, 0.16),
-                sector: Color::WHITE.alpha(0.76),
-                sector_hover: Color::WHITE.alpha(0.92),
-                sector_rim: Color::WHITE.alpha(0.58),
-                core: oklcha(0.90, 0.02, 250.0, 0.66),
-                text: oklcha(0.18, 0.02, 255.0, 0.94),
-                text_2: oklcha(0.46, 0.02, 255.0, 0.85),
-                icon: oklcha(0.46, 0.022, 255.0, 0.82),
-                icon_on: oklcha(0.18, 0.02, 255.0, 0.96),
+                // macOS Control Center Matte Light: creamy satin translucency + crisp ink contrast
+                glass_top: oklcha(0.97, 0.006, 250.0, 0.86),
+                glass_bottom: oklcha(0.93, 0.008, 250.0, 0.88),
+                specular: Color::WHITE.alpha(0.60),
+                plate_top: Color::WHITE.alpha(0.86),
+                plate_bottom: Color::WHITE.alpha(0.76),
+                plate_2: Color::WHITE.alpha(0.64),
+                hover: Color::WHITE.alpha(0.94),
+                accent: oklcha(0.55, 0.19, 258.0, 0.96),
+                accent_hi: oklcha(0.63, 0.17, 254.0, 0.98),
+                accent_soft: oklcha(0.55, 0.19, 258.0, 0.16),
+                sector: oklcha(0.96, 0.006, 250.0, 0.86),
+                sector_hover: Color::WHITE.alpha(0.95),
+                sector_rim: Color::WHITE.alpha(0.44),
+                core: oklcha(0.92, 0.008, 250.0, 0.82),
+                text: oklcha(0.16, 0.014, 255.0, 0.96),
+                text_2: oklcha(0.42, 0.014, 255.0, 0.90),
+                icon: oklcha(0.38, 0.016, 255.0, 0.88),
+                icon_on: oklcha(0.15, 0.014, 255.0, 0.98),
                 icon_accent_fg: Color::WHITE,
-                shadow_ambient: oklcha(0.24, 0.04, 255.0, 0.20),
-                shadow_contact: oklcha(0.24, 0.04, 255.0, 0.09),
+                shadow_ambient: oklcha(0.22, 0.025, 255.0, 0.18),
+                shadow_contact: oklcha(0.22, 0.025, 255.0, 0.09),
             }
         }
     }
@@ -276,16 +276,16 @@ fn build_ring_overlay(s: &State, p: Palette) -> Shape {
         };
         let path = sector_path(RING_CENTER, RING_CENTER, RING_INNER, r_out, a0, a1);
         let fill = if is_active {
-            p.accent.alpha(0.58)
+            p.accent.alpha(0.86)
         } else {
-            Color::WHITE.alpha(0.16)
+            p.hover
         };
         shape = shape.fill_path(&path, fill);
 
         let rim = sector_path(
             RING_CENTER,
             RING_CENTER,
-            r_out - 2.2,
+            r_out - 2.0,
             r_out,
             a0 + 0.025,
             a1 - 0.025,
@@ -293,9 +293,9 @@ fn build_ring_overlay(s: &State, p: Palette) -> Shape {
         shape = shape.fill_path(
             &rim,
             if is_active {
-                Color::WHITE.alpha(0.38)
+                Color::WHITE.alpha(0.24)
             } else {
-                Color::WHITE.alpha(0.22)
+                p.sector_rim
             },
         );
     }
@@ -307,7 +307,16 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
     let mut ring = el()
         .key("radial-ring")
         .size(RING_SIZE, RING_SIZE)
-        .cursor(Cursor::Pointer);
+        .cursor(Cursor::Pointer)
+        .transition(
+            Transition::opacity()
+                .combined(Transition::scale(0.90))
+                .combined(Transition::blur(6.0)),
+        )
+        .transition_motion(
+            Curve::tween(0.28, Easing::EASE_OUT),
+            Curve::tween(0.22, Easing::EASE_OUT),
+        );
 
     if s.backdrop_rgba.is_some() {
         ring = ring
@@ -383,13 +392,12 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
                 .size(22.0, 22.0)
                 .center()
                 .cursor(Cursor::Pointer)
-                .motion(Spring::new(0.75, 0.16))
+                .motion(Spring::new(0.82, 0.28))
                 .press_scale(0.88)
                 .press_motion(press_in(), press_out())
                 .on_press_tx(move |s: &mut State, tx| {
                     s.commit_memo_editor();
                     s.active_slot = slot;
-                    s.refresh_lens_textures(dark);
                     if slot == Slot::History {
                         sync_clipboard_now(tx);
                     }
@@ -1392,9 +1400,15 @@ fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHand
     if let Some(hint_str) = hint {
         drag_center = drag_center.child(
             text(hint_str)
+                .key(format!("hint-{hint_str}"))
                 .font(TextStyle::new(11.0, 500.0))
                 .color(p.text_2)
-                .truncate(),
+                .truncate()
+                .transition(Transition::opacity().combined(Transition::blur(2.0)))
+                .transition_motion(
+                    Curve::tween(0.22, Easing::EASE_OUT),
+                    Curve::tween(0.18, Easing::EASE_OUT),
+                ),
         );
     }
 
@@ -1447,8 +1461,8 @@ fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHand
         .min_h(0.0)
         .transition(slot_swap_transition())
         .transition_motion(
-            Curve::tween(0.16, Easing::EASE_OUT),
-            Curve::tween(0.12, Easing::EASE_OUT),
+            Curve::tween(0.28, Easing::EASE_OUT),
+            Curve::tween(0.22, Easing::EASE_OUT),
         )
         .child(body);
 
@@ -1465,6 +1479,15 @@ fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHand
         .radius(20.0)
         .continuous_corners()
         .clip_rounded(20.0)
+        .transition(
+            Transition::opacity()
+                .combined(Transition::scale(0.95))
+                .combined(Transition::blur(5.0)),
+        )
+        .transition_motion(
+            Curve::tween(0.26, Easing::EASE_OUT),
+            Curve::tween(0.22, Easing::EASE_OUT),
+        )
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
         .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient));
 

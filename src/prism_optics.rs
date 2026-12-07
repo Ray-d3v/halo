@@ -74,10 +74,10 @@ fn panel_lut() -> &'static [LutTap] {
         let hx = PANEL_W as f32 * 0.5;
         let hy = PANEL_H as f32 * 0.5;
         let corner = 20.0_f32;
-        let ior = 1.46_f32;
-        let dispersion = 0.018_f32; // refined chromatic rim without neon blobs
-        let bevel = 68.0_f32;
-        let rim = 0.68_f32;
+        let ior = 1.38_f32;
+        let dispersion = 0.008_f32; // calm satin optical edge (macOS Control Center matte)
+        let bevel = 64.0_f32;
+        let rim = 0.42_f32;
 
         for y in 0..PANEL_H {
             for x in 0..PANEL_W {
@@ -113,9 +113,9 @@ fn panel_lut() -> &'static [LutTap] {
                     * rim
                     * dir_light;
 
-                // Keep outer 10px bevel crisp & refractive; softly frost interior for UI legibility
-                let blur_mix = smoothstep(8.0, 24.0, edge);
-                let veil_scale = 0.22 + 0.78 * smoothstep(6.0, 22.0, edge);
+                // Creamy frosted matte interior with a calm optical bevel rim
+                let blur_mix = 0.35 + 0.65 * smoothstep(3.0, 14.0, edge);
+                let veil_scale = 0.58 + 0.42 * smoothstep(3.0, 14.0, edge);
 
                 taps.push(LutTap {
                     dst: ((y * PANEL_W + x) * 4) as u32,
@@ -140,9 +140,9 @@ fn ring_lut() -> &'static [LutTap] {
         let step = TAU / SLOT_COUNT as f32;
         let half_step = step * 0.5;
         let half_gap = RING_GAP_RAD * 0.5;
-        let mag = 1.48_f32;
-        let dispersion = 1.75_f32;
-        let rim = 0.72_f32;
+        let mag = 1.28_f32;
+        let dispersion = 0.75_f32;
+        let rim = 0.48_f32;
 
         for y in 0..RING_H {
             for x in 0..RING_W {
@@ -204,8 +204,8 @@ fn ring_lut() -> &'static [LutTap] {
                     0.0
                 };
 
-                let blur_mix = smoothstep(7.0, 20.0, edge) * 0.52;
-                let veil_scale = 0.40 + 0.60 * smoothstep(5.0, 18.0, edge);
+                let blur_mix = 0.42 + 0.50 * smoothstep(4.0, 14.0, edge);
+                let veil_scale = 0.62 + 0.38 * smoothstep(4.0, 14.0, edge);
 
                 taps.push(LutTap {
                     dst: ((y * RING_W + x) * 4) as u32,
@@ -231,8 +231,8 @@ pub fn fast_frosted_backdrop(bg: &[u8]) -> Vec<u8> {
     }
     let mut a = bg.to_vec();
     let mut b = vec![0u8; WIN_W * WIN_H * 4];
-    box_blur_pass(&a, &mut b, 6);
-    box_blur_pass(&b, &mut a, 6);
+    box_blur_pass(&a, &mut b, 10);
+    box_blur_pass(&b, &mut a, 10);
     a
 }
 
@@ -349,12 +349,12 @@ fn apply_lut(
     out
 }
 
-/// Renders the satellite panel (272x284) in <0.5ms using precomputed prism-lens LUT.
+/// Renders the satellite panel (272x284) in <0.5ms as a calm macOS Control Center satin matte surface.
 pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
     let (veil_rgb, veil_a) = if dark {
-        ([16.0_f32, 20.0, 30.0], 0.60_f32)
+        ([22.0_f32, 25.0, 32.0], 0.74_f32)
     } else {
-        ([250.0_f32, 252.0, 255.0], 0.56_f32)
+        ([246.0_f32, 248.0, 252.0], 0.76_f32)
     };
     apply_lut(panel_lut(), PANEL_W * PANEL_H * 4, bg, bg_blur, veil_rgb, veil_a)
 }
@@ -363,9 +363,9 @@ pub fn render_panel_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
 /// Active/hover highlights are composited on GPU in ui.rs so hover does 0ms CPU work.
 pub fn render_ring_glass(bg: &[u8], bg_blur: &[u8], dark: bool) -> Vec<u8> {
     let (veil_rgb, veil_a) = if dark {
-        ([18.0_f32, 24.0, 38.0], 0.34_f32)
+        ([24.0_f32, 28.0, 36.0], 0.60_f32)
     } else {
-        ([255.0_f32, 255.0, 255.0], 0.28_f32)
+        ([248.0_f32, 250.0, 253.0], 0.64_f32)
     };
     apply_lut(ring_lut(), RING_W * RING_H * 4, bg, bg_blur, veil_rgb, veil_a)
 }
