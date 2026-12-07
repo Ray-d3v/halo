@@ -509,8 +509,18 @@ impl State {
 
     pub fn set_desktop_snapshot(&mut self, snap: crate::win_ops::DesktopSnapshot) {
         let (wx, wy, ww, wh) = (snap.win_x, snap.win_y, snap.win_w, snap.win_h);
-        let sliced = prism_optics::slice_desktop_region(
-            &snap.rgba, snap.x, snap.y, snap.w, snap.h, wx, wy, ww, wh,
+        let sliced = prism_optics::slice_desktop_region_bgra(
+            &snap.bgra,
+            snap.x,
+            snap.y,
+            snap.phys_w,
+            snap.phys_h,
+            snap.buf_w,
+            snap.buf_h,
+            wx,
+            wy,
+            ww,
+            wh,
         );
         self.desktop_snapshot = Some(snap);
         if let Some(rgba) = sliced {
@@ -524,8 +534,18 @@ impl State {
         let Some(snap) = self.desktop_snapshot.as_ref() else {
             return;
         };
-        if let Some(rgba) = prism_optics::slice_desktop_region(
-            &snap.rgba, snap.x, snap.y, snap.w, snap.h, wx, wy, ww, wh,
+        if let Some(rgba) = prism_optics::slice_desktop_region_bgra(
+            &snap.bgra,
+            snap.x,
+            snap.y,
+            snap.phys_w,
+            snap.phys_h,
+            snap.buf_w,
+            snap.buf_h,
+            wx,
+            wy,
+            ww,
+            wh,
         ) {
             self.set_backdrop(rgba, false);
         }

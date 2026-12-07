@@ -289,12 +289,12 @@ fn radial_ring(s: &State, p: Palette, _dark: bool) -> El {
         .cursor(Cursor::Pointer)
         .transition(
             Transition::opacity()
-                .combined(Transition::scale(0.90))
-                .combined(Transition::blur(6.0)),
+                .combined(Transition::scale(0.95))
+                .combined(Transition::blur(2.5)),
         )
         .transition_motion(
-            Curve::tween(0.28, Easing::EASE_OUT),
-            Curve::tween(0.22, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_OUT),
+            Curve::tween(0.11, Easing::EASE_OUT),
         )
         .on_pointer_move_local(move |s: &mut State, ev, _| {
             let dx = ev.x - RING_CENTER;
@@ -1492,12 +1492,12 @@ fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHand
         .clip_rounded(20.0)
         .transition(
             Transition::opacity()
-                .combined(Transition::scale(0.95))
-                .combined(Transition::blur(5.0)),
+                .combined(Transition::scale(0.96))
+                .combined(Transition::blur(2.5)),
         )
         .transition_motion(
-            Curve::tween(0.26, Easing::EASE_OUT),
-            Curve::tween(0.22, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_OUT),
+            Curve::tween(0.11, Easing::EASE_OUT),
         )
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
         .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient));

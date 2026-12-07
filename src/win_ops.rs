@@ -482,7 +482,7 @@ while ($true) {
     if ($m -or $x1 -or $x2) {
         if (-not $latched) {
             $holdTicks++
-            if ($holdTicks -ge 8) {
+            if ($holdTicks -ge 6) {
                 $latched = $true
                 $fired = $true
             }
@@ -528,7 +528,7 @@ while ($true) {
 
     $prevL = $l
     $prevR = $r
-    Start-Sleep -Milliseconds 25
+    Start-Sleep -Milliseconds 16
 }
 "#;
 
@@ -590,13 +590,15 @@ impl Drop for MouseWatcher {
 pub struct DesktopSnapshot {
     pub x: i32,
     pub y: i32,
-    pub w: usize,
-    pub h: usize,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub buf_w: usize,
+    pub buf_h: usize,
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
     pub win_h: i32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 struct BackdropWorker {
@@ -614,6 +616,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -625,9 +628,9 @@ public class HaloBackdrop {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
-    static Bitmap monBmp;
+    static Bitmap fullBmp;
+    static Bitmap halfBmp;
     static byte[] bgraBuf;
-    static byte[] rgbaBuf;
 
     public static void Init() {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
@@ -648,28 +651,30 @@ public class HaloBackdrop {
         var scr = Screen.FromPoint(new Point(wx + ww / 2, wy + wh / 2)).Bounds;
         int mw = scr.Width;
         int mh = scr.Height;
-        int bytes = mw * mh * 4;
-        if (monBmp == null || monBmp.Width != mw || monBmp.Height != mh) {
-            if (monBmp != null) monBmp.Dispose();
-            monBmp = new Bitmap(mw, mh, PixelFormat.Format32bppArgb);
+        int hw = Math.Max(1, mw / 2);
+        int hh = Math.Max(1, mh / 2);
+        int bytes = hw * hh * 4;
+        if (fullBmp == null || fullBmp.Width != mw || fullBmp.Height != mh) {
+            if (fullBmp != null) fullBmp.Dispose();
+            if (halfBmp != null) halfBmp.Dispose();
+            fullBmp = new Bitmap(mw, mh, PixelFormat.Format32bppArgb);
+            halfBmp = new Bitmap(hw, hh, PixelFormat.Format32bppArgb);
             bgraBuf = new byte[bytes];
-            rgbaBuf = new byte[bytes];
         }
-        using (var g = Graphics.FromImage(monBmp)) {
+        using (var g = Graphics.FromImage(fullBmp)) {
             g.CopyFromScreen(scr.Left, scr.Top, 0, 0, new Size(mw, mh), CopyPixelOperation.SourceCopy);
         }
-        var rect = new Rectangle(0, 0, mw, mh);
-        var data = monBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        Marshal.Copy(data.Scan0, bgraBuf, 0, bytes);
-        monBmp.UnlockBits(data);
-        for (int i = 0; i < bytes; i += 4) {
-            rgbaBuf[i] = bgraBuf[i + 2];
-            rgbaBuf[i + 1] = bgraBuf[i + 1];
-            rgbaBuf[i + 2] = bgraBuf[i];
-            rgbaBuf[i + 3] = 255;
+        using (var g2 = Graphics.FromImage(halfBmp)) {
+            g2.InterpolationMode = InterpolationMode.Low;
+            g2.CompositingQuality = CompositingQuality.HighSpeed;
+            g2.DrawImage(fullBmp, 0, 0, hw, hh);
         }
-        File.WriteAllBytes(outFile, rgbaBuf);
-        return "OK|" + scr.Left + "|" + scr.Top + "|" + mw + "|" + mh + "|" + wx + "|" + wy + "|" + ww + "|" + wh;
+        var rect = new Rectangle(0, 0, hw, hh);
+        var data = halfBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(data.Scan0, bgraBuf, 0, bytes);
+        halfBmp.UnlockBits(data);
+        File.WriteAllBytes(outFile, bgraBuf);
+        return "OK|" + scr.Left + "|" + scr.Top + "|" + mw + "|" + mh + "|" + hw + "|" + hh + "|" + wx + "|" + wy + "|" + ww + "|" + wh;
     }
 }
 "@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
@@ -767,24 +772,28 @@ pub fn capture_desktop_snapshot() -> Option<DesktopSnapshot> {
     let mut p = rest.split('|');
     let x = p.next()?.parse::<i32>().ok()?;
     let y = p.next()?.parse::<i32>().ok()?;
-    let w = p.next()?.parse::<usize>().ok()?;
-    let h = p.next()?.parse::<usize>().ok()?;
+    let phys_w = p.next()?.parse::<i32>().ok()?;
+    let phys_h = p.next()?.parse::<i32>().ok()?;
+    let buf_w = p.next()?.parse::<usize>().ok()?;
+    let buf_h = p.next()?.parse::<usize>().ok()?;
     let win_x = p.next()?.parse::<i32>().ok()?;
     let win_y = p.next()?.parse::<i32>().ok()?;
     let win_w = p.next()?.parse::<i32>().ok()?;
     let win_h = p.next()?.parse::<i32>().ok()?;
-    let rgba = std::fs::read(&tmp).ok()?;
-    if rgba.len() == w * h * 4 {
+    let bgra = std::fs::read(&tmp).ok()?;
+    if bgra.len() == buf_w * buf_h * 4 {
         Some(DesktopSnapshot {
             x,
             y,
-            w,
-            h,
+            phys_w,
+            phys_h,
+            buf_w,
+            buf_h,
             win_x,
             win_y,
             win_w,
             win_h,
-            rgba,
+            bgra,
         })
     } else {
         None

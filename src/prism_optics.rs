@@ -399,38 +399,54 @@ pub fn render_ring_sectors(bg: &[u8], bg_blur: &[u8], dark: bool) -> [Vec<u8>; S
     })
 }
 
-/// Slices and resamples window rect `(wx, wy, ww, wh)` from a full-monitor RGBA snapshot
-/// `(mon_x, mon_y, mon_w, mon_h)` into a `584x336` RGBA buffer in <0.25ms for live drag refraction.
-pub fn slice_desktop_region(
-    mon_rgba: &[u8],
+/// Slices and resamples window rect `(wx, wy, ww, wh)` from a (possibly half-res) monitor BGRA
+/// snapshot `(mon_x, mon_y, mon_phys_w, mon_phys_h)` into a `584x336` RGBA buffer in <0.2ms.
+pub fn slice_desktop_region_bgra(
+    mon_bgra: &[u8],
     mon_x: i32,
     mon_y: i32,
-    mon_w: usize,
-    mon_h: usize,
+    mon_phys_w: i32,
+    mon_phys_h: i32,
+    buf_w: usize,
+    buf_h: usize,
     wx: i32,
     wy: i32,
     ww: i32,
     wh: i32,
 ) -> Option<Vec<u8>> {
-    if mon_w == 0 || mon_h == 0 || ww <= 0 || wh <= 0 || mon_rgba.len() < mon_w * mon_h * 4 {
+    if buf_w == 0
+        || buf_h == 0
+        || mon_phys_w <= 0
+        || mon_phys_h <= 0
+        || ww <= 0
+        || wh <= 0
+        || mon_bgra.len() < buf_w * buf_h * 4
+    {
         return None;
     }
     let mut out = vec![0u8; WIN_W * WIN_H * 4];
     let rel_x = wx - mon_x;
     let rel_y = wy - mon_y;
-    let max_x = (mon_w - 1) as i32;
-    let max_y = (mon_h - 1) as i32;
+    let max_x = (buf_w - 1) as i32;
+    let max_y = (buf_h - 1) as i32;
+    let scale_x = buf_w as f32 / mon_phys_w as f32;
+    let scale_y = buf_h as f32 / mon_phys_h as f32;
 
     for dy in 0..WIN_H {
-        let sy = (rel_y + ((dy as i64 * wh as i64) / WIN_H as i64) as i32).clamp(0, max_y) as usize;
-        let src_row = sy * mon_w;
+        let py = rel_y as f32 + (dy as f32 * wh as f32) / WIN_H as f32;
+        let sy = (py * scale_y).round().clamp(0.0, max_y as f32) as usize;
+        let src_row = sy * buf_w;
         let dst_row = dy * WIN_W;
         for dx in 0..WIN_W {
-            let sx =
-                (rel_x + ((dx as i64 * ww as i64) / WIN_W as i64) as i32).clamp(0, max_x) as usize;
+            let px = rel_x as f32 + (dx as f32 * ww as f32) / WIN_W as f32;
+            let sx = (px * scale_x).round().clamp(0.0, max_x as f32) as usize;
             let s = (src_row + sx) * 4;
             let d = (dst_row + dx) * 4;
-            out[d..d + 4].copy_from_slice(&mon_rgba[s..s + 4]);
+            // BGRA -> RGBA swap on the fly (only 584x336 pixels instead of full monitor!)
+            out[d] = mon_bgra[s + 2];
+            out[d + 1] = mon_bgra[s + 1];
+            out[d + 2] = mon_bgra[s];
+            out[d + 3] = 255;
         }
     }
     Some(out)
