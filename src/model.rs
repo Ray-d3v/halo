@@ -218,6 +218,7 @@ pub enum UpdateNotice {
 pub struct State {
     pub active_slot: Slot,
     pub hover_slot: Option<Slot>,
+    pub hover_hint: Option<&'static str>,
     pub theme: ThemeMode,
     pub clipboard: Vec<ClipItem>,
     pub memos: Vec<MemoItem>,
@@ -244,6 +245,7 @@ impl State {
         let mut s = Self {
             active_slot: Slot::History,
             hover_slot: None,
+            hover_hint: None,
             theme: ThemeMode::System,
             clipboard: Vec::new(),
             memos: vec![MemoItem {

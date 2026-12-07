@@ -255,11 +255,23 @@ fn main() {
         spawn_update_check(app.handle(), 3, false);
     }
 
-    // Mouse-only summon watcher (middle/side hold >= 220ms or right+left rocker)
+    // Mouse-only summon & click-outside auto-hide watcher
     let mouse_enabled = Arc::new(AtomicBool::new(true));
     let _mouse_watcher = if !headless {
         let h_mouse = app.handle();
-        win_ops::MouseWatcher::start(mouse_enabled.clone(), move || toggle_window(&h_mouse))
+        win_ops::MouseWatcher::start(mouse_enabled.clone(), move |sig| match sig {
+            win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
+            win_ops::MouseSignal::ClickOutside => {
+                if h_mouse.is_visible() {
+                    h_mouse.update(|s, _| {
+                        s.hover_slot = None;
+                        s.hover_hint = None;
+                        s.commit_memo_editor();
+                    });
+                    h_mouse.hide();
+                }
+            }
+        })
     } else {
         None
     };

@@ -107,12 +107,12 @@ fn slot_icon(slot: Slot) -> &'static Icon {
 
 fn slot_a11y_label(slot: Slot) -> &'static str {
     match slot {
-        Slot::History => "History",
-        Slot::Transform => "Transform",
-        Slot::Capture => "Capture",
+        Slot::History => "クリップボード",
+        Slot::Transform => "テキスト整形",
+        Slot::Capture => "スクショ",
         Slot::Ocr => "OCR",
-        Slot::Memo => "Memo",
-        Slot::Pin => "Pin",
+        Slot::Memo => "メモ",
+        Slot::Pin => "固定・色",
     }
 }
 
@@ -283,15 +283,13 @@ pub fn sync_clipboard_now(tx: &mut Tx) {
 }
 
 fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
-    handle.update(|s, _| s.capture_busy = true);
-    let handle_hide = handle.clone();
-    if fullscreen {
-        handle_hide.hide();
-    }
+    handle.update(|s, _| {
+        s.capture_busy = true;
+        s.hover_hint = None;
+    });
+    handle.hide();
     std::thread::spawn(move || {
-        if fullscreen {
-            std::thread::sleep(std::time::Duration::from_millis(180));
-        }
+        std::thread::sleep(std::time::Duration::from_millis(140));
         let filename = format!("halo-{}.png", storage::now_unix());
         let out = storage::captures_dir().join(filename);
         let result = if fullscreen {
@@ -305,17 +303,22 @@ fn spawn_capture(handle: AppHandle<State>, fullscreen: bool) {
                 s.add_capture(path);
             }
         });
-        if fullscreen {
-            handle.open();
-            handle.focus();
-        }
+        handle.open();
+        handle.focus();
     });
 }
 
 fn spawn_ocr(handle: AppHandle<State>, snip_first: bool) {
-    handle.update(|s, _| s.ocr_busy = true);
+    handle.update(|s, _| {
+        s.ocr_busy = true;
+        s.hover_hint = None;
+    });
+    if snip_first {
+        handle.hide();
+    }
     std::thread::spawn(move || {
         if snip_first {
+            std::thread::sleep(std::time::Duration::from_millis(140));
             let out = storage::captures_dir().join(format!("halo-ocr-{}.png", storage::now_unix()));
             let _ = win_ops::capture_region(&out);
         }
@@ -328,6 +331,21 @@ fn spawn_ocr(handle: AppHandle<State>, snip_first: bool) {
                 tx.copy_rich(ClipboardContent::new(extracted));
             }
         });
+        if snip_first {
+            handle.open();
+            handle.focus();
+        }
+    });
+}
+
+fn spawn_paste_text(handle: AppHandle<State>, content: String) {
+    handle.update(|s, _| {
+        s.hover_slot = None;
+        s.hover_hint = None;
+    });
+    handle.hide();
+    std::thread::spawn(move || {
+        win_ops::paste_text_into_active_window(&content);
     });
 }
 
@@ -389,6 +407,13 @@ fn icon_btn(
         .hover(p.hover)
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if inside {
+                s.hover_hint = Some(label);
+            } else if s.hover_hint == Some(label) {
+                s.hover_hint = None;
+            }
+        })
         .child(icon(ic, size).color(fg))
         .on_press_tx(on_press)
 }
@@ -414,6 +439,13 @@ fn action_tile(
         .hover(if active { p.accent } else { p.hover })
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if inside {
+                s.hover_hint = Some(label);
+            } else if s.hover_hint == Some(label) {
+                s.hover_hint = None;
+            }
+        })
         .child(icon(ic, 19.0).color(if active { p.icon_accent_fg } else { p.icon_on }))
         .on_press_tx(on_press)
 }
@@ -450,7 +482,7 @@ fn open_clip_menu(item: &ClipItem, press: PointerPress, tx: &mut Tx) {
     });
 }
 
-fn history_body(s: &State, p: Palette) -> El {
+fn history_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
     if s.clipboard.is_empty() {
         return empty_icon_well(&icons::HISTORY, p);
     }
@@ -465,9 +497,10 @@ fn history_body(s: &State, p: Palette) -> El {
 
     for item in &s.clipboard {
         let id = item.id;
-        let content_copy = item.content.clone();
+        let content_paste = item.content.clone();
         let item_menu = item.clone();
         let copied = s.copied_id == Some(id);
+        let h_paste = handle.clone();
 
         if item.kind == ClipKind::Image {
             let path = PathBuf::from(&item.content);
@@ -526,9 +559,20 @@ fn history_body(s: &State, p: Palette) -> El {
             .hover(p.hover)
             .cursor(Cursor::Pointer)
             .motion(motion::SNAPPY)
+            .on_hover_change(|s: &mut State, inside, _| {
+                if inside {
+                    s.hover_hint = Some("クリックで貼り付け");
+                } else if s.hover_hint == Some("クリックで貼り付け") {
+                    s.hover_hint = None;
+                }
+            })
             .on_press_tx(move |s: &mut State, tx| {
                 s.copied_id = Some(id);
-                tx.copy_rich(ClipboardContent::new(content_copy.clone()));
+                if let Some(h) = &h_paste {
+                    spawn_paste_text((**h).clone(), content_paste.clone());
+                } else {
+                    tx.copy_rich(ClipboardContent::new(content_paste.clone()));
+                }
             })
             .on_secondary_press(move |_: &mut State, press, tx| {
                 open_clip_menu(&item_menu, press, tx);
@@ -554,7 +598,7 @@ fn history_body(s: &State, p: Palette) -> El {
     list
 }
 
-fn transform_body(s: &State, p: Palette) -> El {
+fn transform_body(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>) -> El {
     let preview_str = s.latest_text_clip().unwrap_or("").to_owned();
     let preview = if preview_str.is_empty() {
         row()
@@ -584,12 +628,17 @@ fn transform_body(s: &State, p: Palette) -> El {
     };
 
     let run_op = |op: TransformOp| {
+        let h_op = handle.clone();
         move |s: &mut State, tx: &mut Tx| {
             if let Some(src) = s.latest_text_clip().map(str::to_owned) {
                 let out = apply_transform(&src, op);
                 s.last_transform = Some(op);
                 s.add_clip_text(out.clone());
-                tx.copy_rich(ClipboardContent::new(out));
+                if let Some(h) = &h_op {
+                    spawn_paste_text((**h).clone(), out);
+                } else {
+                    tx.copy_rich(ClipboardContent::new(out));
+                }
             }
         }
     };
@@ -600,7 +649,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-plain",
             &icons::TEXT,
-            "Plain text",
+            "書式なし貼付",
             s.last_transform == Some(TransformOp::Plain),
             p,
             run_op(TransformOp::Plain),
@@ -608,7 +657,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-join",
             &icons::JOIN_LINES,
-            "Join lines",
+            "改行を連結",
             s.last_transform == Some(TransformOp::JoinLines),
             p,
             run_op(TransformOp::JoinLines),
@@ -616,7 +665,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-json",
             &icons::BRACES,
-            "Format JSON",
+            "JSON整形",
             s.last_transform == Some(TransformOp::JsonPretty),
             p,
             run_op(TransformOp::JsonPretty),
@@ -628,7 +677,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-url",
             &icons::PERCENT,
-            "URL decode",
+            "URLデコード",
             s.last_transform == Some(TransformOp::UrlDecode),
             p,
             run_op(TransformOp::UrlDecode),
@@ -636,7 +685,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-dedup",
             &icons::DEDUP,
-            "Deduplicate lines",
+            "重複行を削除",
             s.last_transform == Some(TransformOp::DedupLines),
             p,
             run_op(TransformOp::DedupLines),
@@ -644,7 +693,7 @@ fn transform_body(s: &State, p: Palette) -> El {
         .child(action_tile(
             "tx-compact",
             &icons::TRANSFORM,
-            "Compact whitespace",
+            "空白を整理",
             s.last_transform == Some(TransformOp::CompactSpace),
             p,
             run_op(TransformOp::CompactSpace),
@@ -670,7 +719,7 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "cap-region",
             &icons::CAPTURE,
-            "Region capture",
+            "範囲スクショ",
             s.capture_busy,
             p,
             move |_, _| spawn_capture((*h_region).clone(), false),
@@ -678,7 +727,7 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "cap-full",
             &icons::FULLSCREEN,
-            "Fullscreen capture",
+            "モニター全体",
             false,
             p,
             move |_, _| spawn_capture((*h_full).clone(), true),
@@ -686,7 +735,7 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "cap-folder",
             &icons::FOLDER,
-            "Open captures folder",
+            "保存フォルダ",
             false,
             p,
             |_, tx| {
@@ -747,7 +796,7 @@ fn capture_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
 
 fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
     let h_clip = handle.clone();
-    let h_snip = handle;
+    let h_snip = handle.clone();
 
     let actions = row()
         .w_full()
@@ -755,7 +804,7 @@ fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "ocr-snip",
             &icons::CAPTURE,
-            "Snip and OCR",
+            "範囲をOCR",
             s.ocr_busy,
             p,
             move |_, _| spawn_ocr((*h_snip).clone(), true),
@@ -763,7 +812,7 @@ fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "ocr-clip",
             &icons::OCR,
-            "OCR clipboard image",
+            "クリップ画像をOCR",
             false,
             p,
             move |_, _| spawn_ocr((*h_clip).clone(), false),
@@ -773,6 +822,7 @@ fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         empty_icon_well(&icons::OCR, p)
     } else {
         let out = s.ocr_result.clone();
+        let h_paste = handle;
         col()
             .w_full()
             .grow(1.0)
@@ -784,8 +834,15 @@ fn ocr_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
             .hover(p.hover)
             .cursor(Cursor::Pointer)
             .scroll(ScrollSpec::default())
-            .on_press_tx(move |_: &mut State, tx| {
-                tx.copy_rich(ClipboardContent::new(out.clone()));
+            .on_hover_change(|s: &mut State, inside, _| {
+                if inside {
+                    s.hover_hint = Some("クリックで貼り付け");
+                } else if s.hover_hint == Some("クリックで貼り付け") {
+                    s.hover_hint = None;
+                }
+            })
+            .on_press_tx(move |_: &mut State, _| {
+                spawn_paste_text((*h_paste).clone(), out.clone());
             })
             .child(
                 text(s.ocr_result.clone())
@@ -837,7 +894,7 @@ fn memo_body(s: &State, p: Palette) -> El {
                     "memo-add",
                     &icons::PLUS,
                     14.0,
-                    "New memo",
+                    "新規メモ",
                     p.icon,
                     p,
                     |s, _| s.add_memo(),
@@ -846,7 +903,7 @@ fn memo_body(s: &State, p: Palette) -> El {
                     "memo-copy",
                     &icons::COPY,
                     13.0,
-                    "Copy memo",
+                    "メモをコピー",
                     p.icon,
                     p,
                     move |s, tx| {
@@ -860,7 +917,7 @@ fn memo_body(s: &State, p: Palette) -> El {
                     "memo-del",
                     &icons::TRASH,
                     13.0,
-                    "Delete memo",
+                    "メモを削除",
                     p.icon,
                     p,
                     |s, _| s.remove_active_memo(),
@@ -897,7 +954,7 @@ fn memo_body(s: &State, p: Palette) -> El {
 
 fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
     let h_pin = handle.clone();
-    let h_pick = handle;
+    let h_pick = handle.clone();
 
     let actions = row()
         .w_full()
@@ -905,7 +962,7 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "tool-topmost",
             &icons::LAYERS,
-            "Toggle window always on top",
+            "ウィンドウ最前面固定",
             s.pinned_window,
             p,
             move |_, _| spawn_toggle_topmost((*h_pin).clone()),
@@ -913,7 +970,7 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
         .child(action_tile(
             "tool-eyedropper",
             &icons::EYEDROPPER,
-            "Pick color under cursor",
+            "スポイトで色取得",
             false,
             p,
             move |_, _| spawn_eyedropper((*h_pick).clone()),
@@ -928,11 +985,12 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
             for hex_code in chunk {
                 let code = hex_code.clone();
                 let swatch_color = c(hex_code);
+                let h_sw = handle.clone();
                 r = r.child(
                     row()
                         .key(format!("swatch-{hex_code}"))
                         .role("button")
-                        .label("Copy color")
+                        .label("色を貼り付け")
                         .grow(1.0)
                         .h_full()
                         .center()
@@ -942,8 +1000,15 @@ fn pin_body(s: &State, p: Palette, handle: Arc<AppHandle<State>>) -> El {
                         .hover(p.hover)
                         .cursor(Cursor::Pointer)
                         .motion(motion::SNAPPY)
-                        .on_press_tx(move |_: &mut State, tx| {
-                            tx.copy_rich(ClipboardContent::new(code.clone()));
+                        .on_hover_change(|s: &mut State, inside, _| {
+                            if inside {
+                                s.hover_hint = Some("色を貼り付け");
+                            } else if s.hover_hint == Some("色を貼り付け") {
+                                s.hover_hint = None;
+                            }
+                        })
+                        .on_press_tx(move |_: &mut State, _| {
+                            spawn_paste_text((*h_sw).clone(), code.clone());
                         })
                         .child(el().size(28.0, 28.0).radius(14.0).fill(swatch_color)),
                 );
@@ -984,6 +1049,13 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             } else {
                 p.accent
             }))
+            .on_hover_change(|s: &mut State, inside, _| {
+                if inside {
+                    s.hover_hint = Some("アップデート");
+                } else if s.hover_hint == Some("アップデート") {
+                    s.hover_hint = None;
+                }
+            })
             .on_press(move |s: &mut State| {
                 if !s.updating {
                     spawn_apply_update((*h_upd).clone(), url.clone());
@@ -1021,7 +1093,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             "btn-theme",
             &icons::THEME,
             13.0,
-            "Switch theme",
+            "テーマ切替",
             p.icon,
             p,
             |s, _| s.cycle_theme(),
@@ -1030,7 +1102,7 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             "btn-hide",
             &icons::CLOSE,
             13.0,
-            "Hide",
+            "非表示",
             p.icon,
             p,
             |s, tx| {
@@ -1039,7 +1111,20 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
             },
         ));
 
-    // Minimal icon-only top bar: active slot glyph + subtle drag space + actions
+    // Minimal icon-only top bar: subtle hover-only hint in the quiet drag center (zero text at rest)
+    let hint = s
+        .hover_hint
+        .or_else(|| s.hover_slot.map(slot_a11y_label));
+    let mut drag_center = row().grow(1.0).h(26.0).px(8.0).center_y().window_drag();
+    if let Some(hint_str) = hint {
+        drag_center = drag_center.child(
+            text(hint_str)
+                .font(TextStyle::new(11.0, 500.0))
+                .color(p.text_2)
+                .truncate(),
+        );
+    }
+
     let header = row()
         .w_full()
         .center_y()
@@ -1052,12 +1137,12 @@ fn satellite_panel(s: &State, p: Palette, handle: Option<Arc<AppHandle<State>>>)
                 .fill(p.accent_soft)
                 .child(icon(slot_icon(s.active_slot), 14.0).color(p.accent)),
         )
-        .child(el().grow(1.0).h(26.0).window_drag())
+        .child(drag_center)
         .child(right_actions);
 
     let body = match s.active_slot {
-        Slot::History => history_body(s, p),
-        Slot::Transform => transform_body(s, p),
+        Slot::History => history_body(s, p, handle),
+        Slot::Transform => transform_body(s, p, handle),
         Slot::Capture => {
             if let Some(h) = handle {
                 capture_body(s, p, h)

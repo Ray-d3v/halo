@@ -31,22 +31,57 @@ fn run_powershell(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Captures the primary virtual screen to `out_path` (PNG) and copies it to the clipboard.
+/// Captures the full monitor containing the cursor (Per-Monitor DPI v2 aware, physical pixels),
+/// saves PNG to `out_path`, and copies the image to the clipboard.
 pub fn capture_fullscreen(out_path: &Path) -> Option<PathBuf> {
     let escaped = out_path.to_string_lossy().replace('\'', "''");
     let script = format!(
         r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bmp.Size)
-$bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
-[System.Windows.Forms.Clipboard]::SetImage($bmp)
-$g.Dispose()
-$bmp.Dispose()
-Write-Output 'OK'
+Add-Type @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class HaloCapFull {{
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+    [DllImport("user32.dll", CharSet=CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [StructLayout(LayoutKind.Sequential)] struct POINT {{ public int X; public int Y; }}
+    [StructLayout(LayoutKind.Sequential)] struct RECT {{ public int Left, Top, Right, Bottom; }}
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Auto)]
+    struct MONITORINFO {{ public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }}
+
+    public static bool Run(string outPath) {{
+        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
+        var cur = Cursor.Position;
+        var mon = MonitorFromPoint(new POINT {{ X = cur.X, Y = cur.Y }}, 2);
+        var mi = new MONITORINFO {{ cbSize = Marshal.SizeOf(typeof(MONITORINFO)) }};
+        int x, y, w, h;
+        if (GetMonitorInfo(mon, ref mi)) {{
+            x = mi.rcMonitor.Left; y = mi.rcMonitor.Top;
+            w = mi.rcMonitor.Right - mi.rcMonitor.Left;
+            h = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+        }} else {{
+            var vs = SystemInformation.VirtualScreen;
+            x = vs.Left; y = vs.Top; w = vs.Width; h = vs.Height;
+        }}
+        if (w <= 0 || h <= 0) return false;
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {{
+            using (var g = Graphics.FromImage(bmp)) {{
+                g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+            }}
+            bmp.Save(outPath, ImageFormat.Png);
+            Clipboard.SetImage(bmp);
+        }}
+        return true;
+    }}
+}}
+"@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
+if ([HaloCapFull]::Run('{escaped}')) {{ Write-Output 'OK' }}
 "#
     );
     let res = run_powershell(&script)?;
@@ -57,27 +92,147 @@ Write-Output 'OK'
     }
 }
 
-/// Launches Windows native screen snip (`ms-screenclip:`) and saves the captured clipboard image.
+/// Custom lightweight Per-Monitor DPI v2 region screenshot overlay (no ms-screenclip).
+/// Freezes the entire virtual screen, lets the user drag a selection rectangle,
+/// saves PNG to `out_path` and copies it to the clipboard. Esc or Right-Click cancels.
 pub fn capture_region(out_path: &Path) -> Option<PathBuf> {
     let escaped = out_path.to_string_lossy().replace('\'', "''");
     let script = format!(
         r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Clipboard]::Clear()
-Start-Process 'ms-screenclip:'
-for ($i = 0; $i -lt 80; $i++) {{
-    Start-Sleep -Milliseconds 250
-    if ([System.Windows.Forms.Clipboard]::ContainsImage()) {{
-        $img = [System.Windows.Forms.Clipboard]::GetImage()
-        if ($null -ne $img) {{
-            $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
-            $img.Dispose()
-            Write-Output 'OK'
-            break
+Add-Type @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class HaloRegionForm : Form {{
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+
+    private Bitmap screenBmp;
+    private Point startPt;
+    private Point currPt;
+    private bool dragging;
+    public Rectangle Selection {{ get; private set; }}
+
+    public HaloRegionForm(Bitmap bmp, int left, int top, int width, int height) {{
+        this.screenBmp = bmp;
+        this.FormBorderStyle = FormBorderStyle.None;
+        this.StartPosition = FormStartPosition.Manual;
+        this.Location = new Point(left, top);
+        this.Size = new Size(width, height);
+        this.TopMost = true;
+        this.ShowInTaskbar = false;
+        this.DoubleBuffered = true;
+        this.Cursor = Cursors.Cross;
+        this.KeyPreview = true;
+        this.Selection = Rectangle.Empty;
+
+        this.KeyDown += (s, e) => {{
+            if (e.KeyCode == Keys.Escape) {{
+                this.Selection = Rectangle.Empty;
+                this.DialogResult = DialogResult.Cancel;
+                this.Close();
+            }}
+        }};
+        this.MouseDown += (s, e) => {{
+            if (e.Button == MouseButtons.Right) {{
+                this.Selection = Rectangle.Empty;
+                this.DialogResult = DialogResult.Cancel;
+                this.Close();
+                return;
+            }}
+            if (e.Button == MouseButtons.Left) {{
+                dragging = true;
+                startPt = e.Location;
+                currPt = e.Location;
+                this.Invalidate();
+            }}
+        }};
+        this.MouseMove += (s, e) => {{
+            if (dragging) {{
+                currPt = e.Location;
+                this.Invalidate();
+            }}
+        }};
+        this.MouseUp += (s, e) => {{
+            if (dragging && e.Button == MouseButtons.Left) {{
+                dragging = false;
+                currPt = e.Location;
+                var rect = MakeRect(startPt, currPt);
+                if (rect.Width >= 4 && rect.Height >= 4) {{
+                    this.Selection = rect;
+                    this.DialogResult = DialogResult.OK;
+                }} else {{
+                    this.DialogResult = DialogResult.Cancel;
+                }}
+                this.Close();
+            }}
+        }};
+    }}
+
+    private static Rectangle MakeRect(Point a, Point b) {{
+        int x = Math.Min(a.X, b.X);
+        int y = Math.Min(a.Y, b.Y);
+        int w = Math.Abs(a.X - b.X);
+        int h = Math.Abs(a.Y - b.Y);
+        return new Rectangle(x, y, w, h);
+    }}
+
+    protected override void OnPaint(PaintEventArgs e) {{
+        var g = e.Graphics;
+        g.DrawImageUnscaled(screenBmp, 0, 0);
+        using (var veil = new SolidBrush(Color.FromArgb(115, 10, 14, 22))) {{
+            if (!dragging) {{
+                g.FillRectangle(veil, this.ClientRectangle);
+                return;
+            }}
+            var r = MakeRect(startPt, currPt);
+            using (var reg = new Region(this.ClientRectangle)) {{
+                reg.Exclude(r);
+                g.FillRegion(veil, reg);
+            }}
+            if (r.Width > 0 && r.Height > 0) {{
+                using (var pen = new Pen(Color.FromArgb(240, 59, 130, 246), 2f)) {{
+                    g.DrawRectangle(pen, r);
+                }}
+            }}
+        }}
+    }}
+
+    public static bool Run(string outPath) {{
+        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
+        int vx = GetSystemMetrics(76);
+        int vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78);
+        int vh = GetSystemMetrics(79);
+        if (vw <= 0 || vh <= 0) return false;
+
+        using (var full = new Bitmap(vw, vh, PixelFormat.Format32bppArgb)) {{
+            using (var g = Graphics.FromImage(full)) {{
+                g.CopyFromScreen(vx, vy, 0, 0, new Size(vw, vh), CopyPixelOperation.SourceCopy);
+            }}
+            using (var form = new HaloRegionForm(full, vx, vy, vw, vh)) {{
+                var res = form.ShowDialog();
+                if (res != DialogResult.OK || form.Selection.Width < 4 || form.Selection.Height < 4) {{
+                    return false;
+                }}
+                var sel = Rectangle.Intersect(form.Selection, new Rectangle(0, 0, vw, vh));
+                if (sel.Width < 4 || sel.Height < 4) return false;
+                using (var crop = full.Clone(sel, PixelFormat.Format32bppArgb)) {{
+                    crop.Save(outPath, ImageFormat.Png);
+                    Clipboard.SetImage(crop);
+                }}
+                return true;
+            }}
         }}
     }}
 }}
+"@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
+if ([HaloRegionForm]::Run('{escaped}')) {{ Write-Output 'OK' }}
 "#
     );
     let res = run_powershell(&script)?;
@@ -86,6 +241,37 @@ for ($i = 0; $i -lt 80; $i++) {{
     } else {
         None
     }
+}
+
+/// Copies `text` to the Windows clipboard and sends Ctrl+V into the active target window.
+/// Call `handle.hide()` immediately before invoking this so focus returns to the user's text box.
+pub fn paste_text_into_active_window(text: &str) {
+    let encoded = text.replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class HaloPaste {{
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    public static void SendCtrlV() {{
+        const byte VK_CONTROL = 0x11;
+        const byte VK_V = 0x56;
+        const uint KEYEVENTF_KEYUP = 0x0002;
+        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_V, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_V, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }}
+}}
+"@
+[System.Windows.Forms.Clipboard]::SetText('{encoded}')
+Start-Sleep -Milliseconds 70
+[HaloPaste]::SendCtrlV()
+"#
+    );
+    let _ = run_powershell(&script);
 }
 
 /// Runs Windows native offline WinRT OCR on the current clipboard image.
@@ -174,11 +360,17 @@ Write-Output ([HaloWin]::ToggleNext())
     }
 }
 
-/// Samples the pixel color under the current cursor and returns `#RRGGBB`.
+/// Samples the pixel color under the current cursor (Per-Monitor DPI aware) and returns `#RRGGBB`.
 pub fn pick_cursor_color() -> Option<String> {
     let script = r##"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class HaloDpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); }
+"@
+try { [HaloDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
 $pos = [System.Windows.Forms.Cursor]::Position
 $bmp = New-Object System.Drawing.Bitmap(1, 1)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -196,13 +388,15 @@ Write-Output ("#{0:X2}{1:X2}{2:X2}" -f $c.R, $c.G, $c.B)
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseSignal {
+    Toggle,
+    ClickOutside,
+}
 
-/// Lightweight background mouse trigger watcher (no global OS hook, zero input lag).
-/// Triggers on:
-/// - Middle button (wheel click) held >= 220ms
-/// - Side button (XButton1 / XButton2) held >= 220ms
-/// - Right button held + Left click (rocker gesture)
-/// Also repositions the Halo window so the radial ring center appears right under the cursor.
+/// Lightweight background mouse watcher (no global OS hook, zero input lag).
+/// - Emits `Toggle` on Middle/Side hold (>= 220ms) or Right+Left rocker, positioning ring at cursor.
+/// - Emits `ClickOutside` when Halo is visible and the user clicks outside the Halo window bounds.
 pub struct MouseWatcher {
     child: Option<Child>,
 }
@@ -210,7 +404,7 @@ pub struct MouseWatcher {
 impl MouseWatcher {
     pub fn start(
         enabled: Arc<AtomicBool>,
-        on_trigger: impl Fn() + Send + 'static,
+        on_signal: impl Fn(MouseSignal) + Send + 'static,
     ) -> Option<Self> {
         let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -218,14 +412,24 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class HaloMouse {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    public static bool IsOutsideVisibleHalo(int cx, int cy) {
+        IntPtr h = FindWindow(null, "Halo");
+        if (h == IntPtr.Zero || !IsWindowVisible(h)) return false;
+        RECT r;
+        if (!GetWindowRect(h, out r)) return false;
+        return (cx < r.Left || cx > r.Right || cy < r.Top || cy > r.Bottom);
+    }
 
     public static void MoveToCursor(int cx, int cy, int waLeft, int waTop, int waRight, int waBottom) {
         IntPtr h = FindWindow(null, "Halo");
@@ -247,10 +451,13 @@ public class HaloMouse {
     }
 }
 "@
+try { [HaloMouse]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch {}
 
 $holdTicks = 0
 $latched = $false
 $rockerLatched = $false
+$prevL = $false
+$prevR = $false
 while ($true) {
     $m = [HaloMouse]::IsDown(0x04)
     $x1 = [HaloMouse]::IsDown(0x05)
@@ -287,8 +494,19 @@ while ($true) {
         [HaloMouse]::MoveToCursor($pos.X, $pos.Y, $wa.Left, $wa.Top, $wa.Right, $wa.Bottom)
         [Console]::Out.WriteLine("TOGGLE")
         [Console]::Out.Flush()
+    } elseif (($l -and -not $prevL) -or ($r -and -not $prevR)) {
+        if (-not ($l -and $r)) {
+            $pos = [System.Windows.Forms.Cursor]::Position
+            if ([HaloMouse]::IsOutsideVisibleHalo($pos.X, $pos.Y)) {
+                [Console]::Out.WriteLine("OUTSIDE")
+                [Console]::Out.Flush()
+            }
+        }
     }
-    Start-Sleep -Milliseconds 28
+
+    $prevL = $l
+    $prevR = $r
+    Start-Sleep -Milliseconds 25
 }
 "#;
 
@@ -313,8 +531,14 @@ while ($true) {
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if line.trim() == "TOGGLE" && enabled_reader.load(Ordering::Relaxed) {
-                    on_trigger();
+                match line.trim() {
+                    "TOGGLE" if enabled_reader.load(Ordering::Relaxed) => {
+                        on_signal(MouseSignal::Toggle);
+                    }
+                    "OUTSIDE" => {
+                        on_signal(MouseSignal::ClickOutside);
+                    }
+                    _ => {}
                 }
             }
         });
