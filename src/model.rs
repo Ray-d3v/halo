@@ -1,9 +1,10 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::path::{Path, PathBuf};
 
-use rune::{Image, ImageCache, TextEdit, Waker};
+use rune::{Image, ImageCache, Pixels, TextEdit, Waker};
 use serde::{Deserialize, Serialize};
 
+use crate::prism_optics;
 use crate::storage::{self, PersistedData};
 use crate::updater::ReleaseInfo;
 
@@ -246,6 +247,12 @@ pub struct State {
     pub update_notice: UpdateNotice,
     pub updating: bool,
     pub persist: bool,
+    pub backdrop_rgba: Option<Vec<u8>>,
+    pub show_demo_backdrop: bool,
+    pub backdrop_px: Pixels,
+    pub panel_lens_px: Pixels,
+    pub ring_lens_px: Pixels,
+    last_lens_key: Option<(Slot, Option<Slot>, bool)>,
     image_cache: Option<ImageCache>,
     next_id: u64,
 }
@@ -277,6 +284,12 @@ impl State {
             update_notice: UpdateNotice::Idle,
             updating: false,
             persist: false,
+            backdrop_rgba: None,
+            show_demo_backdrop: false,
+            backdrop_px: Pixels::new(),
+            panel_lens_px: Pixels::new(),
+            ring_lens_px: Pixels::new(),
+            last_lens_key: None,
             image_cache: None,
             next_id: 2,
         };
@@ -488,13 +501,70 @@ impl State {
         self.add_clip_text(hex);
     }
 
+    pub fn set_backdrop(&mut self, rgba: Vec<u8>, show_in_bg: bool) {
+        if rgba.len() != prism_optics::WIN_W * prism_optics::WIN_H * 4 {
+            return;
+        }
+        self.backdrop_px.set(
+            prism_optics::WIN_W as u32,
+            prism_optics::WIN_H as u32,
+            rgba.clone(),
+        );
+        self.backdrop_rgba = Some(rgba);
+        self.show_demo_backdrop = show_in_bg;
+        self.last_lens_key = None;
+        let dark = self.theme.is_dark(true);
+        self.refresh_lens_textures(dark);
+    }
+
+    pub fn refresh_lens_textures(&mut self, dark: bool) {
+        let Some(bg) = self.backdrop_rgba.as_deref() else {
+            return;
+        };
+        let key = (self.active_slot, self.hover_slot, dark);
+        if self.last_lens_key == Some(key) {
+            return;
+        }
+        let panel_changed = self.last_lens_key.map(|(_, _, d)| d) != Some(dark);
+        if panel_changed || self.last_lens_key.is_none() {
+            let panel = prism_optics::render_panel_glass(
+                bg,
+                prism_optics::WIN_W,
+                prism_optics::WIN_H,
+                dark,
+            );
+            self.panel_lens_px.set(
+                prism_optics::PANEL_W as u32,
+                prism_optics::PANEL_H as u32,
+                panel,
+            );
+        }
+        let ring = prism_optics::render_ring_glass(
+            bg,
+            prism_optics::WIN_W,
+            prism_optics::WIN_H,
+            self.active_slot,
+            self.hover_slot,
+            dark,
+        );
+        self.ring_lens_px.set(
+            prism_optics::RING_W as u32,
+            prism_optics::RING_H as u32,
+            ring,
+        );
+        self.last_lens_key = Some(key);
+    }
+
     pub fn cycle_theme(&mut self) {
         self.theme = self.theme.cycle();
+        let dark = self.theme.is_dark(true);
+        self.refresh_lens_textures(dark);
         self.save_if_enabled();
     }
 
     pub fn populate_demo(&mut self) {
         self.persist = false;
+        self.set_backdrop(prism_optics::demo_backdrop_rgba(), true);
         self.clipboard = vec![
             ClipItem {
                 id: 101,

@@ -255,30 +255,42 @@ fn build_ring_shape(s: &State, p: Palette) -> Shape {
 }
 
 fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
+    let ring_surface = if s.backdrop_rgba.is_some() {
+        el().absolute(0.0, 0.0)
+            .size(RING_SIZE, RING_SIZE)
+            .pixels_fit(&s.ring_lens_px, SurfaceFit::Fill)
+    } else {
+        canvas(build_ring_shape(s, p))
+            .absolute(0.0, 0.0)
+            .size(RING_SIZE, RING_SIZE)
+            .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle()))
+    };
+
     let mut ring = el()
         .key("radial-ring")
         .size(RING_SIZE, RING_SIZE)
         .cursor(Cursor::Pointer)
-        .child(
-            canvas(build_ring_shape(s, p))
-                .absolute(0.0, 0.0)
-                .size(RING_SIZE, RING_SIZE)
-                .shader(prism_shader::ring_shader(dark, s.active_slot.center_angle())),
-        )
-        .on_pointer_move_local(|s: &mut State, ev, _| {
+        .child(ring_surface)
+        .on_pointer_move_local(move |s: &mut State, ev, _| {
             let dx = ev.x - RING_CENTER;
             let dy = ev.y - RING_CENTER;
-            s.hover_slot = hit_test_ring(dx, dy, RING_INNER, RING_OUTER_ACTIVE + 6.0);
-        })
-        .on_hover_change(|s: &mut State, inside, _| {
-            if !inside {
-                s.hover_slot = None;
+            let next = hit_test_ring(dx, dy, RING_INNER, RING_OUTER_ACTIVE + 6.0);
+            if s.hover_slot != next {
+                s.hover_slot = next;
+                s.refresh_lens_textures(dark);
             }
         })
-        .on_press_tx(|s: &mut State, tx| {
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if !inside && s.hover_slot.is_some() {
+                s.hover_slot = None;
+                s.refresh_lens_textures(dark);
+            }
+        })
+        .on_press_tx(move |s: &mut State, tx| {
             if let Some(slot) = s.hover_slot {
                 s.commit_memo_editor();
                 s.active_slot = slot;
+                s.refresh_lens_textures(dark);
                 if slot == Slot::History {
                     sync_clipboard_now(tx);
                 }
@@ -320,6 +332,7 @@ fn radial_ring(s: &State, p: Palette, dark: bool) -> El {
                 .on_press_tx(move |s: &mut State, tx| {
                     s.commit_memo_editor();
                     s.active_slot = slot;
+                    s.refresh_lens_textures(dark);
                     if slot == Slot::History {
                         sync_clipboard_now(tx);
                     }
@@ -1388,28 +1401,40 @@ fn satellite_panel(s: &State, p: Palette, dark: bool, handle: Option<Arc<AppHand
         .radius(1.0)
         .fill(p.specular);
 
-    el().key("satellite-panel")
+    let mut panel = el()
+        .key("satellite-panel")
         .w(272.0)
         .h(284.0)
         .radius(20.0)
         .continuous_corners()
         .clip_rounded(20.0)
-        .system_material(SystemMaterial::Glass)
-        .gradient(p.glass_top, p.glass_bottom)
-        .shader(prism_shader::panel_shader(dark))
         .box_shadow(Shadow::core_animation(0.0, 2.0, 10.0, p.shadow_contact))
-        .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient))
-        .child(specular_top)
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .padding(14.0)
-                .gap(10.0)
-                .child(header)
-                .children(update_banner(s, p))
-                .child(body_stage),
-        )
+        .box_shadow(Shadow::core_animation(0.0, 18.0, 42.0, p.shadow_ambient));
+
+    if s.backdrop_rgba.is_some() {
+        panel = panel.child(
+            el().absolute(0.0, 0.0)
+                .size(272.0, 284.0)
+                .pixels_fit(&s.panel_lens_px, SurfaceFit::Fill),
+        );
+    } else {
+        panel = panel
+            .system_material(SystemMaterial::Glass)
+            .gradient(p.glass_top, p.glass_bottom)
+            .shader(prism_shader::panel_shader(dark))
+            .child(specular_top);
+    }
+
+    panel.child(
+        col()
+            .w_full()
+            .h_full()
+            .padding(14.0)
+            .gap(10.0)
+            .child(header)
+            .children(update_banner(s, p))
+            .child(body_stage),
+    )
 }
 
 pub fn view_with_handle(
@@ -1420,16 +1445,25 @@ pub fn view_with_handle(
     let dark = s.theme.is_dark(cx.system_dark());
     let p = Palette::for_theme(dark);
 
-    // Pure spatial separation (24px breathing gap), zero connector lines or outer frames
-    row()
-        .key("halo-root")
+    let foreground = row()
         .w_full()
         .h_full()
         .padding(20.0)
         .gap(24.0)
         .center()
         .child(satellite_panel(s, p, dark, handle))
-        .child(radial_ring(s, p, dark))
+        .child(radial_ring(s, p, dark));
+
+    let mut root = el().key("halo-root").w_full().h_full();
+    if s.show_demo_backdrop {
+        root = root.child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(&s.backdrop_px, SurfaceFit::Fill),
+        );
+    }
+    root.child(foreground)
 }
 
 #[cfg(test)]

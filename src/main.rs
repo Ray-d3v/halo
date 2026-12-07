@@ -3,6 +3,7 @@
 
 mod icons;
 mod model;
+mod prism_optics;
 mod prism_shader;
 mod storage;
 mod ui;
@@ -69,9 +70,22 @@ fn toggle_window(handle: &AppHandle<State>) {
         handle.update(|s, _| s.commit_memo_editor());
         handle.hide();
     } else {
-        handle.open();
-        handle.focus();
-        handle.update(|_, tx| ui::sync_clipboard_now(tx));
+        // Capture real desktop behind Halo before showing so prism-lens refracts the real screen
+        let h_open = handle.clone();
+        std::thread::spawn(move || {
+            let bg = win_ops::capture_halo_backdrop_rgba(
+                prism_optics::WIN_W as u32,
+                prism_optics::WIN_H as u32,
+            );
+            h_open.update(move |s, tx| {
+                if let Some(rgba) = bg {
+                    s.set_backdrop(rgba, false);
+                }
+                ui::sync_clipboard_now(tx);
+            });
+            h_open.open();
+            h_open.focus();
+        });
     }
 }
 
@@ -200,31 +214,37 @@ fn main() {
                 s.theme = ThemeMode::Dark;
                 s.populate_demo();
                 s.active_slot = Slot::History;
+                s.refresh_lens_textures(true);
             }),
             ("history-light", |s| {
                 s.theme = ThemeMode::Light;
                 s.populate_demo();
                 s.active_slot = Slot::History;
+                s.refresh_lens_textures(false);
             }),
             ("transform", |s| {
                 s.theme = ThemeMode::Dark;
                 s.populate_demo();
                 s.active_slot = Slot::Transform;
+                s.refresh_lens_textures(true);
             }),
             ("memo", |s| {
                 s.theme = ThemeMode::Dark;
                 s.populate_demo();
                 s.active_slot = Slot::Memo;
+                s.refresh_lens_textures(true);
             }),
             ("pin", |s| {
                 s.theme = ThemeMode::Dark;
                 s.populate_demo();
                 s.active_slot = Slot::Pin;
+                s.refresh_lens_textures(true);
             }),
             ("ocr", |s| {
                 s.theme = ThemeMode::Dark;
                 s.populate_demo();
                 s.active_slot = Slot::Ocr;
+                s.refresh_lens_textures(true);
             }),
         ],
         ..AppSpec::new("Halo", (584.0, 336.0), init_state, render_view)

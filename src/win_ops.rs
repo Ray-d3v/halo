@@ -555,3 +555,86 @@ impl Drop for MouseWatcher {
         }
     }
 }
+
+
+/// Captures the desktop region directly behind the Halo window (Per-Monitor DPI v2 aware)
+/// and returns tightly packed 584x336 RGBA bytes for real-time prism-lens refraction.
+pub fn capture_halo_backdrop_rgba(out_w: u32, out_h: u32) -> Option<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!("halo-bg-{}.raw", std::process::id()));
+    let escaped = tmp.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public class HaloBackdrop {{
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [StructLayout(LayoutKind.Sequential)] struct RECT {{ public int Left, Top, Right, Bottom; }}
+
+    public static bool Capture(string outFile, int outW, int outH) {{
+        try {{ SetProcessDpiAwarenessContext(new IntPtr(-4)); }} catch {{}}
+        IntPtr h = FindWindow(null, "Halo");
+        int x, y, w, hh;
+        RECT r;
+        if (h != IntPtr.Zero && GetWindowRect(h, out r) && (r.Right - r.Left) > 50 && (r.Bottom - r.Top) > 50) {{
+            x = r.Left; y = r.Top; w = r.Right - r.Left; hh = r.Bottom - r.Top;
+        }} else {{
+            var pos = Cursor.Position;
+            w = outW; hh = outH;
+            x = pos.X - (int)(w * 0.753);
+            y = pos.Y - hh / 2;
+        }}
+        using (var src = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {{
+            using (var g = Graphics.FromImage(src)) {{
+                g.CopyFromScreen(x, y, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
+            }}
+            using (var dst = new Bitmap(outW, outH, PixelFormat.Format32bppArgb)) {{
+                using (var g2 = Graphics.FromImage(dst)) {{
+                    g2.InterpolationMode = InterpolationMode.Bilinear;
+                    g2.DrawImage(src, 0, 0, outW, outH);
+                }}
+                var rect = new Rectangle(0, 0, outW, outH);
+                var data = dst.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                int bytes = outW * outH * 4;
+                byte[] bgra = new byte[bytes];
+                Marshal.Copy(data.Scan0, bgra, 0, bytes);
+                dst.UnlockBits(data);
+                byte[] rgba = new byte[bytes];
+                for (int i = 0; i < bytes; i += 4) {{
+                    rgba[i] = bgra[i + 2];
+                    rgba[i + 1] = bgra[i + 1];
+                    rgba[i + 2] = bgra[i];
+                    rgba[i + 3] = 255;
+                }}
+                File.WriteAllBytes(outFile, rgba);
+            }}
+        }}
+        return true;
+    }}
+}}
+"@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
+if ([HaloBackdrop]::Capture('{escaped}', {out_w}, {out_h})) {{ Write-Output 'OK' }}
+"#
+    );
+    let res = run_powershell(&script)?;
+    if !res.contains("OK") {
+        return None;
+    }
+    let bytes = std::fs::read(&tmp).ok()?;
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.len() == (out_w * out_h * 4) as usize {
+        Some(bytes)
+    } else {
+        None
+    }
+}
