@@ -70,16 +70,14 @@ fn toggle_window(handle: &AppHandle<State>) {
         handle.update(|s, _| s.commit_memo_editor());
         handle.hide();
     } else {
-        // Capture real desktop behind Halo before showing so prism-lens refracts the real screen
+        // Capture full monitor behind Halo before showing so both initial summon and live dragging
+        // refract the real desktop in ~1ms with zero flicker.
         let h_open = handle.clone();
         std::thread::spawn(move || {
-            let bg = win_ops::capture_halo_backdrop_rgba(
-                prism_optics::WIN_W as u32,
-                prism_optics::WIN_H as u32,
-            );
+            let snap = win_ops::capture_desktop_snapshot();
             h_open.update(move |s, tx| {
-                if let Some(rgba) = bg {
-                    s.set_backdrop(rgba, false);
+                if let Some(mon) = snap {
+                    s.set_desktop_snapshot(mon);
                 }
                 ui::sync_clipboard_now(tx);
             });
@@ -285,18 +283,24 @@ fn main() {
         // Background GitHub Releases update check 3s after launch
         spawn_update_check(app.handle(), 3, false);
 
-        // If relaunched right after an auto-update, briefly show confirmation banner
+        // If relaunched right after an auto-update, capture desktop snapshot and show confirmation banner
         if std::env::args().any(|a| a == "--updated") {
             let h_done = app.handle();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                h_done.open();
-                h_done.focus();
-                h_done.update(|s, _| {
+                h_done.hide();
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let snap = win_ops::capture_desktop_snapshot();
+                h_done.update(move |s, _| {
+                    if let Some(mon) = snap {
+                        s.set_desktop_snapshot(mon);
+                    }
                     s.update_notice = UpdateNotice::Updated {
                         version: format!("v{}", updater::CURRENT_VERSION),
                     };
                 });
+                h_done.open();
+                h_done.focus();
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 h_done.update(|s, _| {
                     if matches!(s.update_notice, UpdateNotice::Updated { .. }) {
@@ -313,6 +317,11 @@ fn main() {
         let h_mouse = app.handle();
         win_ops::MouseWatcher::start(mouse_enabled.clone(), move |sig| match sig {
             win_ops::MouseSignal::Toggle => toggle_window(&h_mouse),
+            win_ops::MouseSignal::Moved { x, y, w, h } => {
+                h_mouse.update(move |s, _| {
+                    s.update_backdrop_for_window_rect(x, y, w, h);
+                });
+            }
             win_ops::MouseSignal::ClickOutside => {
                 if h_mouse.is_visible() {
                     let h_hide = h_mouse.clone();

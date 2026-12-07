@@ -392,6 +392,7 @@ Write-Output ("#{0:X2}{1:X2}{2:X2}" -f $c.R, $c.G, $c.B)
 pub enum MouseSignal {
     Toggle,
     ClickOutside,
+    Moved { x: i32, y: i32, w: i32, h: i32 },
 }
 
 /// Lightweight background mouse watcher (no global OS hook, zero input lag).
@@ -431,6 +432,17 @@ public class HaloMouse {
         return (cx < r.Left || cx > r.Right || cy < r.Top || cy > r.Bottom);
     }
 
+    public static string GetVisibleHaloRect() {
+        IntPtr h = FindWindow(null, "Halo");
+        if (h == IntPtr.Zero || !IsWindowVisible(h)) return "";
+        RECT r;
+        if (!GetWindowRect(h, out r)) return "";
+        int w = r.Right - r.Left;
+        int hh = r.Bottom - r.Top;
+        if (w <= 50 || hh <= 50) return "";
+        return r.Left + "|" + r.Top + "|" + w + "|" + hh;
+    }
+
     public static void MoveToCursor(int cx, int cy, int waLeft, int waTop, int waRight, int waBottom) {
         IntPtr h = FindWindow(null, "Halo");
         if (h == IntPtr.Zero) return;
@@ -458,6 +470,7 @@ $latched = $false
 $rockerLatched = $false
 $prevL = $false
 $prevR = $false
+$lastRect = ""
 while ($true) {
     $m = [HaloMouse]::IsDown(0x04)
     $x1 = [HaloMouse]::IsDown(0x05)
@@ -504,6 +517,15 @@ while ($true) {
         }
     }
 
+    $curRect = [HaloMouse]::GetVisibleHaloRect()
+    if ($curRect -ne "" -and $curRect -ne $lastRect) {
+        $lastRect = $curRect
+        [Console]::Out.WriteLine("MOVED|" + $curRect)
+        [Console]::Out.Flush()
+    } elseif ($curRect -eq "") {
+        $lastRect = ""
+    }
+
     $prevL = $l
     $prevR = $r
     Start-Sleep -Milliseconds 25
@@ -531,14 +553,21 @@ while ($true) {
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                match line.trim() {
-                    "TOGGLE" if enabled_reader.load(Ordering::Relaxed) => {
-                        on_signal(MouseSignal::Toggle);
+                let t = line.trim();
+                if t == "TOGGLE" && enabled_reader.load(Ordering::Relaxed) {
+                    on_signal(MouseSignal::Toggle);
+                } else if t == "OUTSIDE" {
+                    on_signal(MouseSignal::ClickOutside);
+                } else if let Some(rest) = t.strip_prefix("MOVED|") {
+                    let mut p = rest.split('|');
+                    if let (Some(x), Some(y), Some(w), Some(h)) = (
+                        p.next().and_then(|v| v.parse::<i32>().ok()),
+                        p.next().and_then(|v| v.parse::<i32>().ok()),
+                        p.next().and_then(|v| v.parse::<i32>().ok()),
+                        p.next().and_then(|v| v.parse::<i32>().ok()),
+                    ) {
+                        on_signal(MouseSignal::Moved { x, y, w, h });
                     }
-                    "OUTSIDE" => {
-                        on_signal(MouseSignal::ClickOutside);
-                    }
-                    _ => {}
                 }
             }
         });
@@ -557,6 +586,19 @@ impl Drop for MouseWatcher {
 }
 
 
+#[derive(Clone)]
+pub struct DesktopSnapshot {
+    pub x: i32,
+    pub y: i32,
+    pub w: usize,
+    pub h: usize,
+    pub win_x: i32,
+    pub win_y: i32,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub rgba: Vec<u8>,
+}
+
 struct BackdropWorker {
     _child: Child,
     stdin: ChildStdin,
@@ -572,7 +614,6 @@ Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -584,7 +625,7 @@ public class HaloBackdrop {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
-    static Bitmap dstBmp;
+    static Bitmap monBmp;
     static byte[] bgraBuf;
     static byte[] rgbaBuf;
 
@@ -592,44 +633,35 @@ public class HaloBackdrop {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     }
 
-    public static bool Capture(string outFile, int outW, int outH) {
+    public static string CaptureMonitor(string outFile) {
         IntPtr h = FindWindow(null, "Halo");
-        int x, y, w, hh;
+        int wx, wy, ww, wh;
         RECT r;
         if (h != IntPtr.Zero && GetWindowRect(h, out r) && (r.Right - r.Left) > 50 && (r.Bottom - r.Top) > 50) {
-            x = r.Left; y = r.Top; w = r.Right - r.Left; hh = r.Bottom - r.Top;
+            wx = r.Left; wy = r.Top; ww = r.Right - r.Left; wh = r.Bottom - r.Top;
         } else {
             var pos = Cursor.Position;
-            w = outW; hh = outH;
-            x = pos.X - (int)(w * 0.753);
-            y = pos.Y - hh / 2;
+            ww = 584; wh = 336;
+            wx = pos.X - (int)(ww * 0.753);
+            wy = pos.Y - wh / 2;
         }
-        int bytes = outW * outH * 4;
-        if (dstBmp == null || dstBmp.Width != outW || dstBmp.Height != outH) {
-            if (dstBmp != null) dstBmp.Dispose();
-            dstBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+        var scr = Screen.FromPoint(new Point(wx + ww / 2, wy + wh / 2)).Bounds;
+        int mw = scr.Width;
+        int mh = scr.Height;
+        int bytes = mw * mh * 4;
+        if (monBmp == null || monBmp.Width != mw || monBmp.Height != mh) {
+            if (monBmp != null) monBmp.Dispose();
+            monBmp = new Bitmap(mw, mh, PixelFormat.Format32bppArgb);
             bgraBuf = new byte[bytes];
             rgbaBuf = new byte[bytes];
         }
-        if (w == outW && hh == outH) {
-            using (var g = Graphics.FromImage(dstBmp)) {
-                g.CopyFromScreen(x, y, 0, 0, new Size(outW, outH), CopyPixelOperation.SourceCopy);
-            }
-        } else {
-            using (var src = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {
-                using (var g = Graphics.FromImage(src)) {
-                    g.CopyFromScreen(x, y, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
-                }
-                using (var g2 = Graphics.FromImage(dstBmp)) {
-                    g2.InterpolationMode = InterpolationMode.Bilinear;
-                    g2.DrawImage(src, 0, 0, outW, outH);
-                }
-            }
+        using (var g = Graphics.FromImage(monBmp)) {
+            g.CopyFromScreen(scr.Left, scr.Top, 0, 0, new Size(mw, mh), CopyPixelOperation.SourceCopy);
         }
-        var rect = new Rectangle(0, 0, outW, outH);
-        var data = dstBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var rect = new Rectangle(0, 0, mw, mh);
+        var data = monBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         Marshal.Copy(data.Scan0, bgraBuf, 0, bytes);
-        dstBmp.UnlockBits(data);
+        monBmp.UnlockBits(data);
         for (int i = 0; i < bytes; i += 4) {
             rgbaBuf[i] = bgraBuf[i + 2];
             rgbaBuf[i + 1] = bgraBuf[i + 1];
@@ -637,7 +669,7 @@ public class HaloBackdrop {
             rgbaBuf[i + 3] = 255;
         }
         File.WriteAllBytes(outFile, rgbaBuf);
-        return true;
+        return "OK|" + scr.Left + "|" + scr.Top + "|" + mw + "|" + mh + "|" + wx + "|" + wy + "|" + ww + "|" + wh;
     }
 }
 "@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
@@ -647,19 +679,12 @@ public class HaloBackdrop {
 while ($true) {
     $line = [Console]::In.ReadLine()
     if ($null -eq $line -or $line -eq "QUIT") { break }
-    $parts = $line.Split('|')
-    if ($parts.Length -eq 3) {
-        try {
-            if ([HaloBackdrop]::Capture($parts[0], [int]$parts[1], [int]$parts[2])) {
-                [Console]::Out.WriteLine("OK")
-            } else {
-                [Console]::Out.WriteLine("ERR")
-            }
-        } catch {
-            [Console]::Out.WriteLine("ERR")
-        }
-        [Console]::Out.Flush()
+    try {
+        [Console]::Out.WriteLine([HaloBackdrop]::CaptureMonitor($line))
+    } catch {
+        [Console]::Out.WriteLine("ERR")
     }
+    [Console]::Out.Flush()
 }
 "#;
     let mut cmd = Command::new("powershell.exe");
@@ -694,7 +719,7 @@ while ($true) {
 }
 
 /// Pre-warms the persistent backdrop capture worker in the background on startup
-/// so the very first summon captures in ~15ms instead of compiling C# on demand.
+/// so the very first summon captures in ~20ms instead of compiling C# on demand.
 pub fn prewarm_backdrop_capturer() {
     let lock = BACKDROP_WORKER.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
@@ -718,31 +743,49 @@ pub fn shutdown_backdrop_capturer() {
     }
 }
 
-/// Captures the desktop region directly behind the Halo window (Per-Monitor DPI v2 aware)
-/// in ~15ms via the persistent warm worker and returns 584x336 RGBA bytes.
-pub fn capture_halo_backdrop_rgba(out_w: u32, out_h: u32) -> Option<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!("halo-bg-{}.raw", std::process::id()));
+/// Captures the full monitor behind Halo (Per-Monitor DPI v2 aware) in ~20ms via the warm worker
+/// so dragging Halo anywhere on screen updates real background refraction in ~1ms with zero flicker.
+pub fn capture_desktop_snapshot() -> Option<DesktopSnapshot> {
+    let tmp = std::env::temp_dir().join(format!("halo-mon-{}.raw", std::process::id()));
     let lock = BACKDROP_WORKER.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().ok()?;
     if guard.is_none() {
         *guard = start_backdrop_worker();
     }
     let worker = guard.as_mut()?;
-    let req = format!("{}|{}|{}\n", tmp.to_string_lossy(), out_w, out_h);
+    let req = format!("{}\n", tmp.to_string_lossy());
     if worker.stdin.write_all(req.as_bytes()).is_err() || worker.stdin.flush().is_err() {
         *guard = None;
         return None;
     }
     let mut resp = String::new();
-    if worker.stdout.read_line(&mut resp).is_err() || !resp.contains("OK") {
-        if resp.is_empty() {
-            *guard = None;
-        }
+    if worker.stdout.read_line(&mut resp).is_err() {
+        *guard = None;
         return None;
     }
-    let bytes = std::fs::read(&tmp).ok()?;
-    if bytes.len() == (out_w * out_h * 4) as usize {
-        Some(bytes)
+    let rest = resp.trim().strip_prefix("OK|")?;
+    let mut p = rest.split('|');
+    let x = p.next()?.parse::<i32>().ok()?;
+    let y = p.next()?.parse::<i32>().ok()?;
+    let w = p.next()?.parse::<usize>().ok()?;
+    let h = p.next()?.parse::<usize>().ok()?;
+    let win_x = p.next()?.parse::<i32>().ok()?;
+    let win_y = p.next()?.parse::<i32>().ok()?;
+    let win_w = p.next()?.parse::<i32>().ok()?;
+    let win_h = p.next()?.parse::<i32>().ok()?;
+    let rgba = std::fs::read(&tmp).ok()?;
+    if rgba.len() == w * h * 4 {
+        Some(DesktopSnapshot {
+            x,
+            y,
+            w,
+            h,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
+            rgba,
+        })
     } else {
         None
     }

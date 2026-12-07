@@ -249,6 +249,7 @@ pub struct State {
     pub persist: bool,
     pub backdrop_rgba: Option<Vec<u8>>,
     backdrop_blur: Option<Vec<u8>>,
+    desktop_snapshot: Option<crate::win_ops::DesktopSnapshot>,
     pub show_demo_backdrop: bool,
     pub backdrop_px: Pixels,
     pub panel_lens_px: Pixels,
@@ -287,6 +288,7 @@ impl State {
             persist: false,
             backdrop_rgba: None,
             backdrop_blur: None,
+            desktop_snapshot: None,
             show_demo_backdrop: false,
             backdrop_px: Pixels::new(),
             panel_lens_px: Pixels::new(),
@@ -501,6 +503,30 @@ impl State {
         self.colors.insert(0, hex.clone());
         self.colors.truncate(12);
         self.add_clip_text(hex);
+    }
+
+    pub fn set_desktop_snapshot(&mut self, snap: crate::win_ops::DesktopSnapshot) {
+        let (wx, wy, ww, wh) = (snap.win_x, snap.win_y, snap.win_w, snap.win_h);
+        let sliced = prism_optics::slice_desktop_region(
+            &snap.rgba, snap.x, snap.y, snap.w, snap.h, wx, wy, ww, wh,
+        );
+        self.desktop_snapshot = Some(snap);
+        if let Some(rgba) = sliced {
+            self.set_backdrop(rgba, false);
+        }
+    }
+
+    /// Updates refracted panel & ring live from the cached full-monitor snapshot in ~1ms
+    /// as Halo is dragged across the screen (zero flicker, zero IPC).
+    pub fn update_backdrop_for_window_rect(&mut self, wx: i32, wy: i32, ww: i32, wh: i32) {
+        let Some(snap) = self.desktop_snapshot.as_ref() else {
+            return;
+        };
+        if let Some(rgba) = prism_optics::slice_desktop_region(
+            &snap.rgba, snap.x, snap.y, snap.w, snap.h, wx, wy, ww, wh,
+        ) {
+            self.set_backdrop(rgba, false);
+        }
     }
 
     pub fn set_backdrop(&mut self, rgba: Vec<u8>, show_in_bg: bool) {
